@@ -488,13 +488,20 @@ function Get-RestoreDecisionRows {
         those are ('auto-memory'; 'project' and 'home' for the rest), and
         Suggested what the home mapping would make of it.
 
+        Owner names the archive's project folder a project row belongs to —
+        its own, or the repository a worktree sits in — and is empty for the
+        rest. A project left out of a restore needs no answer for its rows.
+
         The GUI's mapping step, import.ps1 and the check before a restore
         starts all read this one table.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$BackupManifest,
-        [string]$ManifestPath
+        [string]$ManifestPath,
+        # The project folders the archive holds, as Get-ArchiveProjectList
+        # names them. Given, only those can own a row.
+        [string[]]$ArchiveDirs
     )
 
     $sourceHome = [string]$BackupManifest['sourceHome']
@@ -510,10 +517,15 @@ function Get-RestoreDecisionRows {
 
     $rows = [System.Collections.Generic.List[object]]::new()
     if ($remapNeeded) {
+        $dirsArgs = @{ BackupManifest = $BackupManifest }
+        if ($PSBoundParameters.ContainsKey('ArchiveDirs')) { $dirsArgs.ArchiveDirs = $ArchiveDirs }
+        $owners = New-ClaudExtProjectIndex -ProjectDirs (Get-ArchiveProjectDirs @dirsArgs) -SourceHome $sourceHome
         foreach ($r in @(New-PathMapping -SourceHome $sourceHome -TargetHome $targetHome -ProjectPaths @($projects))) {
+            $kind = if ((Get-ClaudExtPathKey $r.From) -eq $homeKey) { 'home' } else { 'project' }
             $rows.Add([pscustomobject]@{
                 From = $r.From; To = $r.To; Resolved = $r.Resolved; Suggested = ''
-                Kind = $(if ((Get-ClaudExtPathKey $r.From) -eq $homeKey) { 'home' } else { 'project' })
+                Kind = $kind
+                Owner = $(if ($kind -eq 'project') { Find-ClaudExtProjectOwner -Index $owners -Path $r.From } else { '' })
             })
         }
     }
@@ -534,7 +546,7 @@ function Get-RestoreDecisionRows {
             }
         }
         $rows.Add([pscustomobject]@{
-            From = $e.Path; To = ''; Resolved = $false; Suggested = [string]$suggested; Kind = 'auto-memory'
+            From = $e.Path; To = ''; Resolved = $false; Suggested = [string]$suggested; Kind = 'auto-memory'; Owner = ''
         })
     }
 
@@ -679,6 +691,10 @@ function Invoke-ClaudExtRestore {
         writes nothing anywhere else, the temp folder included; MANIFEST.json
         and INVENTORY.md stay there. Restoring into this machine, it is a
         folder in the temp directory, and nothing of it is left afterwards.
+
+        A project named in -ExcludeProject is left in the archive: its sessions
+        and memory, its records in ~/.claude.json and its prompt history. What
+        is left out by choice is not counted as missing.
     #>
     [CmdletBinding()]
     param(
@@ -696,7 +712,9 @@ function Invoke-ClaudExtRestore {
         [scriptblock]$OnStep,
         # Where Claude Code keeps its files on this machine. Omitted, it is
         # detected. It does not have to exist yet.
-        [AllowEmptyString()][string]$ClaudeDir
+        [AllowEmptyString()][string]$ClaudeDir,
+        # Project folders, by their name in the archive, to leave out.
+        [string[]]$ExcludeProject = @()
     )
 
     $Archive = Resolve-ClaudExtFullPath $Archive
@@ -756,22 +774,56 @@ function Invoke-ClaudExtRestore {
         # Which transcript folder was named after which path: recorded at
         # backup time since schema 2, rebuilt from the project list for older
         # archives.
-        $knownDirs = @{}
-        $recordedDirs = $backupManifest['projectDirs']
-        if ($recordedDirs -is [System.Collections.IDictionary]) {
-            foreach ($k in $recordedDirs.Keys) { $knownDirs[[string]$k] = [string]$recordedDirs[$k] }
-        }
-        else {
-            foreach ($p in @($backupManifest['projectPaths'] | Where-Object { $_ })) {
-                $name = ConvertTo-ProjectDirName $p
-                if (-not $knownDirs.ContainsKey($name)) { $knownDirs[$name] = $p }
-            }
-        }
+        $archiveDirs = @(Get-ChildItem -LiteralPath (Join-Path $extractedTree 'transcripts') -Directory -Force -ErrorAction SilentlyContinue |
+                         ForEach-Object Name)
+        $knownDirs = Get-ArchiveProjectDirs -BackupManifest $backupManifest -ArchiveDirs $archiveDirs
         $archiveSources = @{}
         foreach ($a in @($backupManifest['sources'] | Where-Object { $_ })) { $archiveSources[[string]$a['id']] = $a }
 
         $warnings = [System.Collections.Generic.List[string]]::new()
         $notes = [System.Collections.Generic.List[string]]::new()
+
+        # Projects left out by choice, matched by their folder's name in the
+        # archive. A name the archive does not hold leaves nothing out, and
+        # says so: a typo must not pass for a choice that was carried out.
+        $leftOut = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $wanted = @($ExcludeProject | Where-Object { $_ })
+        foreach ($name in $wanted) {
+            if ($archiveDirs -ccontains $name) { [void]$leftOut.Add($name) }
+            else { $warnings.Add("'$name' is not a project in this archive, so nothing was left out for it.") }
+        }
+        # Files left out by choice, per source, are not missing when counts are
+        # compared. Staged files not to be written: by choice, or because the
+        # left-out part could not be taken out of them — which is missing.
+        $chosenOut = @{}
+        $skipChosen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $skipFailed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if ($leftOut.Count -gt 0) {
+            $owners = New-ClaudExtProjectIndex -ProjectDirs $knownDirs -SourceHome ([string]$backupManifest['sourceHome'])
+            # Their prompts go from the history. A history with nothing else in
+            # it is not written at all, rather than as an empty file over the
+            # one this machine has.
+            # When the left-out part cannot be taken out, the file stays in the
+            # archive whole rather than coming back with what was left out.
+            foreach ($staged in @(Get-ChildItem -LiteralPath (Join-Path $extractedTree 'history') -File -Force -ErrorAction SilentlyContinue)) {
+                try {
+                    $h = Remove-ClaudExtProjectHistory -Path $staged.FullName -Index $owners -LeftOut $leftOut
+                    if ($h.Dropped -gt 0 -and $h.Kept -eq 0) { [void]$skipChosen.Add($staged.FullName) }
+                }
+                catch {
+                    $warnings.Add("Prompt History not restored: the prompts of the projects left out could not be taken out of it: $($_.Exception.Message)")
+                    [void]$skipFailed.Add($staged.FullName)
+                }
+            }
+            # Their records go from ~/.claude.json before it is merged.
+            foreach ($staged in @(Get-ChildItem -LiteralPath (Join-Path $extractedTree 'claude-json') -File -Force -ErrorAction SilentlyContinue)) {
+                try { $null = Remove-ClaudExtProjectRecords -Path $staged.FullName -Index $owners -LeftOut $leftOut }
+                catch {
+                    $warnings.Add("Project Records not restored: the records of the projects left out could not be taken out of them: $($_.Exception.Message)")
+                    [void]$skipFailed.Add($staged.FullName)
+                }
+            }
+        }
 
         # What to restore: this machine's sources, plus an auto memory folder
         # the archive declares. That folder goes where the restored settings
@@ -914,7 +966,8 @@ function Invoke-ClaudExtRestore {
                 $rewrite = [bool]($remapper -and $s.Remap)
 
                 if ($s.Type -eq 'merge') {
-                    $staged = Get-ChildItem -LiteralPath $stagedDir -File | Select-Object -First 1
+                    $staged = Get-ChildItem -LiteralPath $stagedDir -File |
+                              Where-Object { -not $skipFailed.Contains($_.FullName) } | Select-Object -First 1
                     if ($staged) {
                         if (Test-Path -LiteralPath $destinationRoot -PathType Container) { & $setAside $destinationRoot }
                         $aside = ''
@@ -958,13 +1011,18 @@ function Invoke-ClaudExtRestore {
                 # folder, anything but notes.
                 $only = if ($s.PSObject.Properties['OnlyExtensions']) { @($s.OnlyExtensions) } else { @() }
                 $neverTop = if ($s.CatchAll) { @($s.ExcludeTop) } else { @() }
-                $leftOut = 0
+                $ruleOut = 0
+                $choosing = $s.Id -eq 'transcripts' -and $leftOut.Count -gt 0
                 foreach ($file in Get-ChildItem -LiteralPath $stagedDir -Recurse -File -Force) {
-                    if ($only.Count -gt 0 -and $only -notcontains $file.Extension.ToLowerInvariant()) { $leftOut++; continue }
-                    if ($neverTop.Count -gt 0) {
+                    if ($only.Count -gt 0 -and $only -notcontains $file.Extension.ToLowerInvariant()) { $ruleOut++; continue }
+                    if ($neverTop.Count -gt 0 -or $choosing) {
                         $top = ($file.FullName.Substring($stagedDir.Length).TrimStart('\', '/') -split '[\\/]', 2)[0]
-                        if (@($neverTop | Where-Object { $top -like $_ }).Count -gt 0) { $leftOut++; continue }
+                        if ($neverTop.Count -gt 0 -and @($neverTop | Where-Object { $top -like $_ }).Count -gt 0) { $ruleOut++; continue }
+                        # A project left out by choice: its folder stays in the archive.
+                        if ($choosing -and $leftOut.Contains($top)) { $chosenOut[$s.Id] = 1 + [int]$chosenOut[$s.Id]; continue }
                     }
+                    if ($skipChosen.Contains($file.FullName)) { $chosenOut[$s.Id] = 1 + [int]$chosenOut[$s.Id]; continue }
+                    if ($skipFailed.Contains($file.FullName)) { continue }
                     if ($isFile) {
                         $destination = $destinationRoot
                     }
@@ -995,12 +1053,12 @@ function Invoke-ClaudExtRestore {
                         Write-OperationStep @step -Phase 'restore' -Fraction ($restored / $extractedSafe)
                     }
                 }
-                if ($leftOut -gt 0) {
+                if ($ruleOut -gt 0) {
                     # Left out on purpose, so not counted as missing.
-                    $ruleSkipped[$s.Id] = $leftOut
+                    $ruleSkipped[$s.Id] = $ruleOut
                     $what = if ($only.Count -gt 0) { "files that are not notes ($($only -join ', ') only)" }
                             else { 'files of kinds ClaudExt never collects (plugins, sessions, credentials and the like)' }
-                    $warnings.Add("$($s.Label): $leftOut $what were in the archive and were not restored.")
+                    $warnings.Add("$($s.Label): $ruleOut $what were in the archive and were not restored.")
                 }
             }
             catch {
@@ -1030,6 +1088,18 @@ function Invoke-ClaudExtRestore {
             $warnings.Add("$($legacy.Name): third-party memory plugin data, not restored. It is still in the archive.")
         }
 
+        if ($leftOut.Count -gt 0) {
+            $named = @($leftOut | Sort-Object | ForEach-Object { if ($knownDirs.ContainsKey($_) -and $knownDirs[$_]) { $knownDirs[$_] } else { $_ } })
+            $shown = @($named | Select-Object -First 5) -join ', '
+            $more = if ($named.Count -gt 5) { " and $($named.Count - 5) more" } else { '' }
+            $notes.Add("Left out by choice: $($leftOut.Count) project(s), $shown$more. Their sessions, memory, project records and prompts stay in the archive.")
+            # Records and prompts are found by path. Without one, only the
+            # folder could be left out, and the note must not claim more.
+            $pathless = @($leftOut | Where-Object { -not ($knownDirs.ContainsKey($_) -and $knownDirs[$_]) } | Sort-Object)
+            if ($pathless.Count -gt 0) {
+                $notes.Add("The archive records no path for $($pathless.Count) of them ($(@($pathless | Select-Object -First 3) -join ', ')$(if ($pathless.Count -gt 3) { ', ...' })): their folders stay in the archive, but any project records or prompts naming them came back.")
+            }
+        }
         foreach ($n in $notes) { Write-OperationStep @step -Phase 'restore' -Fraction 1 -Message $n }
         if ($replacedCount -gt 0) {
             Write-OperationStep @step -Phase 'restore' -Fraction 1 `
@@ -1052,6 +1122,7 @@ function Invoke-ClaudExtRestore {
                 $files = if (Test-Path -LiteralPath $dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force).Count } else { 0 }
             }
             if ($ruleSkipped.ContainsKey($id)) { $files -= $ruleSkipped[$id] }
+            if ($chosenOut.ContainsKey($id)) { $files -= $chosenOut[$id] }
             @{ id = $id; files = $files }
         }
         $verdict = Compare-RestoreCount -ManifestJson @{ sources = @($expected) } -ActualCounts $actualCounts
@@ -1084,6 +1155,7 @@ function Invoke-ClaudExtRestore {
         FilesRewritten = $counters.FilesRewritten
         LinesRewritten = $counters.LinesRewritten
         FoldersRenamed = $dirOutcome['known'] + $dirOutcome['prefix']
+        ProjectsLeftOut = $leftOut.Count
         Warnings       = @($warnings)
         Notes          = @($notes)
         SourceHost     = [string]$backupManifest['sourceHost']
@@ -1121,5 +1193,6 @@ function Invoke-GuiRestore {
 
     Invoke-ClaudExtRestore -Archive $Arguments.Archive -Mapping $mapping `
                            -TargetRoot $Arguments.TargetRoot -ClaudeDir $Arguments.ClaudeDir `
+                           -ExcludeProject @($Arguments.ExcludeProject | Where-Object { $_ }) `
                            -Progress $Progress
 }

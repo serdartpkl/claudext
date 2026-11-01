@@ -20,6 +20,10 @@
 .EXAMPLE
     .\import.ps1 -Archive E:\backup.zip -TargetRoot E:\restore-test
     Restores into E:\restore-test as a stand-in home and touches nothing else.
+.EXAMPLE
+    .\import.ps1 -Archive E:\backup.zip -ExcludeProject C:\Users\ada\old-app,C--Users-ada-scratch
+    Leaves two projects out: one named by its path, one by its folder name, as
+    -DryRun lists them.
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +43,13 @@ param(
     [switch]$DryRun,
     # Accepts the automatically resolved mapping without prompting and keeps
     # any path that could not be inferred as it was. For unattended runs.
-    [switch]$Yes
+    [switch]$Yes,
+    # Projects to leave out, each by its path or by its folder name as -DryRun
+    # lists them; several are separated with ',' (or ';' inside quotes: a
+    # shell ends the command at a bare ';'). Their sessions, memory, project
+    # records and prompts are not restored, and nothing is asked about where
+    # they live now.
+    [string[]]$ExcludeProject = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,6 +96,48 @@ $mapping = @{}
 $mappingTable = Invoke-ApiMapping -Parameters @{ Path = $Archive }
 if (-not $mappingTable.Ok) { throw $mappingTable.Error }
 $table = @($mappingTable.Data.Rows)
+$projects = @($mappingTable.Data.Projects)
+
+# Each project left out, by its folder name (exactly, then without regard to
+# case) or by its path. A value that names no project stops the restore
+# before anything is written: a typo must not pass for a choice.
+$leftOut = [System.Collections.Generic.List[string]]::new()
+$findProject = {
+    param([string]$Want)
+    $hit = @($projects | Where-Object { $_.Dir -ceq $Want })
+    if (-not $hit) { $hit = @($projects | Where-Object { $_.Dir -eq $Want }) }
+    if (-not $hit) {
+        $key = Get-ClaudExtPathKey $Want
+        if ($key) { $hit = @($projects | Where-Object { $_.Path -and (Get-ClaudExtPathKey $_.Path) -ceq $key }) }
+    }
+    $hit
+}
+foreach ($value in @($ExcludeProject | Where-Object { $_ })) {
+    # A whole value first: a path may hold a ',' or ';' of its own. pwsh -File
+    # hands the script 'a,b' as one string, whatever shell typed it.
+    $parts = if (@(& $findProject $value.Trim()).Count -gt 0) { @($value.Trim()) }
+             else { @($value -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    foreach ($want in $parts) {
+        $hit = @(& $findProject $want)
+        if ($hit.Count -eq 0) { throw "Not a project in this archive: $want. Run with -DryRun to list them." }
+        if ($hit.Count -gt 1) { throw "More than one project matches $want; name it by its folder: $(($hit | ForEach-Object Dir) -join ', ')" }
+        if (-not $leftOut.Contains($hit[0].Dir)) { $leftOut.Add($hit[0].Dir) }
+    }
+}
+
+if ($DryRun -or $leftOut.Count -gt 0) {
+    Write-Host ''
+    $outNote = if ($leftOut.Count -gt 0) { ", $($leftOut.Count) left out" } else { '' }
+    Write-Host "Projects in the archive ($($projects.Count)$outNote):"
+    foreach ($p in $projects) {
+        $name = if ($p.Path) { $p.Path } else { "$($p.Dir) (path not recorded)" }
+        $what = if ($p.Sessions) { "$($p.Sessions) session(s)" } else { 'memory only' }
+        $when = if ($p.LastUsed) { ([datetime]$p.LastUsed).ToLocalTime().ToString('yyyy-MM-dd') } else { '' }
+        $mark = if ($leftOut.Contains($p.Dir)) { '  - left out' } else { '' }
+        Write-Host ('    {0}  [{1}, {2:N1} MB{3}]{4}' -f $name, $what, ($p.Bytes / 1MB), $(if ($when) { ", $when" } else { '' }), $mark) `
+                   -ForegroundColor $(if ($mark) { 'DarkGray' } else { 'Gray' })
+    }
+}
 
 if ($mappingTable.Data.RemapNeeded) {
     Write-Host ''
@@ -108,8 +160,9 @@ if ($table.Count -gt 0) {
     }
 
     # A folder the archive names itself is asked about even when the home did
-    # not change: the archive alone never picks where files are written.
-    $unresolved = @($table | Where-Object { -not $_.Resolved })
+    # not change: the archive alone never picks where files are written. A
+    # left-out project's paths are not asked about.
+    $unresolved = @($table | Where-Object { -not $_.Resolved -and -not ($_.Owner -and $leftOut.Contains($_.Owner)) })
     if ($unresolved.Count -gt 0) {
         Write-Host ''
         Write-Host '  Could not be inferred - decide where each one lives now:' -ForegroundColor Yellow
@@ -196,6 +249,7 @@ $onStep = {
 $restoreArgs = @{
     Archive = $Archive; Mapping = $mapping; ManifestPath = $ManifestPath
     ClaudeDir = $ClaudeDir; TargetRoot = $TargetRoot; OnStep = $onStep
+    ExcludeProject = @($leftOut)
 }
 if ($WorkDir) { $restoreArgs.WorkDir = $WorkDir }
 $result = Invoke-ClaudExtRestore @restoreArgs

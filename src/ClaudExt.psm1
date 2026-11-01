@@ -65,6 +65,12 @@ Export-ModuleMember -Function @(
     'Get-ClaudExtToolFiles'
     'Test-ClaudExtTool'
     'Sync-ClaudExtTool'
+    'Get-ArchiveProjectDirs'
+    'New-ClaudExtProjectIndex'
+    'Find-ClaudExtProjectOwner'
+    'Get-ArchiveProjectList'
+    'Remove-ClaudExtProjectHistory'
+    'Remove-ClaudExtProjectRecords'
 
     # gui
     'New-ClaudExtToken'

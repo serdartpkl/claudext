@@ -269,8 +269,14 @@ function Invoke-ApiMapping {
     $archive = Invoke-ApiArchive -Parameters $Parameters
     if (-not $archive.Ok) { return $archive }
 
-    # The same table the restore checks its answers against.
-    try { return New-ApiOk -Data (Get-RestoreDecisionRows -BackupManifest $archive.Data.Manifest) }
+    # The same table the restore checks its answers against, and the projects
+    # a person can leave out.
+    try {
+        $projects = @(Get-ArchiveProjectList -ArchivePath $archive.Data.Path -BackupManifest $archive.Data.Manifest)
+        $data = Get-RestoreDecisionRows -BackupManifest $archive.Data.Manifest -ArchiveDirs @($projects | ForEach-Object Dir)
+        $data | Add-Member -NotePropertyName Projects -NotePropertyValue $projects
+        return New-ApiOk -Data $data
+    }
     catch { return New-ApiError -Message $_.Exception.Message -StatusCode 500 }
 }
 
@@ -385,10 +391,26 @@ function Invoke-ApiRestore {
     # A path kept where it was maps to itself, so a mapping of its parent
     # cannot carry it along.
     foreach ($p in $skipped) { if (-not $mapping.ContainsKey($p)) { $mapping[$p] = $p } }
+
+    # Projects left out, by their folder's name in the archive. Every name must
+    # be one of its projects: a name that matches nothing would leave nothing
+    # out, and the restore would bring back what someone chose to leave.
+    $leftOut = @($Parameters['ExcludeProjects'] | Where-Object { $_ } | ForEach-Object { [string]$_ } | Select-Object -Unique)
+    if ($leftOut.Count -gt 0) {
+        try { $inArchive = @(Get-ArchiveProjectList -ArchivePath $archive -BackupManifest $inspect.Data.Manifest | ForEach-Object Dir) }
+        catch { return New-ApiError -Message $_.Exception.Message -StatusCode 500 }
+        $unknown = @($leftOut | Where-Object { $inArchive -cnotcontains $_ })
+        if ($unknown.Count -gt 0) {
+            return New-ApiError -Message ("Not a project in this archive: " + ($unknown -join ', '))
+        }
+    }
     # Every new path must be a full path on this machine, before any job starts.
     try { $null = ConvertTo-RestoreMapping -Mapping $mapping }
     catch { return New-ApiError -Message $_.Exception.Message }
-    $decisions = Get-RestoreDecisionRows -BackupManifest $inspect.Data.Manifest
+    # Rows are owned by the folders the archive holds, as the page was shown.
+    $decisionArgs = @{ BackupManifest = $inspect.Data.Manifest }
+    if ($leftOut.Count -gt 0) { $decisionArgs.ArchiveDirs = $inArchive }
+    $decisions = Get-RestoreDecisionRows @decisionArgs
 
     # An empty target means the live home. Anything else must already exist:
     # creating it here would turn a typo into a stray directory tree.
@@ -406,8 +428,9 @@ function Invoke-ApiRestore {
 
     # Every row the mapping step asked about has an answer: a new place, or
     # the old one kept. That includes a folder the archive names itself,
-    # whether or not the home changed.
-    $open = @($decisions.Rows | Where-Object { -not $_.Resolved } | ForEach-Object From)
+    # whether or not the home changed. A left-out project's rows are not asked.
+    $open = @($decisions.Rows | Where-Object { -not $_.Resolved -and -not ($_.Owner -and $leftOut -ccontains $_.Owner) } |
+              ForEach-Object From)
     $verdict = Test-RestoreMappingComplete -ProjectPaths $open -Mapping $mapping -Skipped $skipped
     if (-not $verdict.Complete) {
         return New-ApiError -Message ("These paths were neither mapped nor skipped: " +
@@ -427,10 +450,11 @@ function Invoke-ApiRestore {
     }
 
     $id = Start-ClaudExtJob -Kind 'restore' -Arguments @{
-        Archive    = $archive
-        Mapping    = $mapping
-        TargetRoot = $targetRoot
-        ClaudeDir  = $claudeDir
+        Archive        = $archive
+        Mapping        = $mapping
+        TargetRoot     = $targetRoot
+        ClaudeDir      = $claudeDir
+        ExcludeProject = $leftOut
     } -Body {
         param($Progress, $Arguments)
         Invoke-GuiRestore -Progress $Progress -Arguments $Arguments

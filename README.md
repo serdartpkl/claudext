@@ -40,6 +40,9 @@ nothing you already have on that machine lost.
 - **Moves with you.** Paths are remapped when the username, the drive or a
   project's location changed. Paths under the old home move automatically;
   anything else is shown to you to decide.
+- **Only what you want back.** Every project in the archive is listed on
+  restore; untick one and its sessions, memory and records stay in the
+  archive.
 - **Nothing is lost.** A file the restore would replace is moved aside first,
   and JSON settings are merged key by key, never overwritten.
 - **No secrets in the archive.** Credentials, `.env` files, SSH keys and your
@@ -83,13 +86,17 @@ be restored on a machine that has nothing yet.
 1. Install PowerShell 7, then double-click `claudext-tool\ClaudExt.cmd` on the
    backup drive.
 2. **Restore** tab — pick the archive and press **Inspect**.
-3. If your home folder changed, ClaudExt shows how every path will move.
+3. Every project in the archive is listed with its sessions, size and when it
+   was last used, all ticked. Untick the ones you do not want back: their
+   sessions, memory, project records and prompt history stay in the archive,
+   and nothing is asked about where they live.
+4. If your home folder changed, ClaudExt shows how every path will move.
    Paths under the old home are translated for you; for a project that lived
    elsewhere (another drive, a network share) type its new location or keep
    the old one.
-4. Choose **This Machine**, or **A Folder** to try the restore somewhere safe
+5. Choose **This Machine**, or **A Folder** to try the restore somewhere safe
    first — a folder stands in for your home, and nothing outside it is touched.
-5. **Restore Backup.** Then start Claude Code, run `/login`, and your projects,
+6. **Restore Backup.** Then start Claude Code, run `/login`, and your projects,
    sessions and memory are where you left them.
 
 Close Claude Code and the Claude app before restoring into this machine: a
@@ -117,7 +124,8 @@ Useful options:
 
 | | |
 |---|---|
-| `import.ps1 -DryRun` | Inspect the archive and show the path mapping, write nothing |
+| `import.ps1 -DryRun` | Inspect the archive, list its projects and show the path mapping, write nothing |
+| `import.ps1 -ExcludeProject C:\Users\ada\old-app,C:\Users\ada\tmp` | Leave projects out, each by its path or by its folder name as `-DryRun` lists it; separate several with commas |
 | `import.ps1 -TargetRoot E:\restore-test` | Restore into a folder that stands in for your home |
 | `import.ps1 -Yes` | Unattended: accept the automatic mapping, keep other paths as they were |
 | `extract.ps1 -ClaudeDir F:\Users\ada\.claude` | Back up a Claude folder from an old disk |
@@ -241,6 +249,12 @@ On macOS and Linux, start with `import.ps1 -DryRun` or a restore into a folder.
   named `proj (copy)` that is not a recorded project moves with it in the text.
 - Only `autoMemoryDirectory` in your user `settings.json` is followed, not one
   set in managed settings or with `--settings`.
+- Leaving a project out keeps its folder, its records in `~/.claude.json` and
+  its prompt history in the archive. What Claude Code keeps outside the
+  project folder — the paste cache, todos, task lists, plans and a custom
+  `autoMemoryDirectory` folder — comes back as it does for every project. For
+  a folder whose path the archive does not record, only the folder itself
+  stays behind, and the restore says so.
 - Terminal output such as Git Bash `/c/Users/...` or WSL `/mnt/c/...` paths is
   history, and is left as it was written.
 

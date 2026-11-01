@@ -275,6 +275,20 @@ button.ghost:hover { background: var(--clay-soft); color: var(--ink); border-col
 details.auto { margin-top: 6px; }
 details.auto summary { cursor: pointer; color: var(--ink-2); font-size: 13.5px; padding: 4px 0; }
 details.auto[open] summary { margin-bottom: 7px; }
+/* The archive's projects, each with a box that leaves it out. A long list
+   scrolls inside the step instead of pushing the decisions out of sight. */
+details.projects { margin: 0 0 10px; }
+details.projects .plist { max-height: 340px; overflow-y: auto; padding-right: 4px; }
+.project-tools { display: flex; gap: 4px; margin: 0 0 4px -10px; }
+.project-tools button { font-size: 12.5px; padding: 3px 10px; }
+.src.proj { align-items: flex-start; padding: 8px 0; }
+.src.proj input { margin-top: 2px; flex: none; }
+.src.proj .name { min-width: 0; font-size: 13px; }
+.src.proj code { font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--ink); }
+.src.proj .unknown { color: var(--ink-3); font-size: 12px; }
+.src.proj .meta { flex: none; padding-left: 12px; white-space: nowrap; }
+.src.proj.off code, .src.proj.off .meta { color: var(--ink-3); }
+.src.proj.off code { text-decoration: line-through; }
 .warn-note { margin-top: 9px; color: var(--warn); font-size: 13px; }
 .map .kind { font-size: 12.5px; color: var(--ink-2); margin-bottom: 4px; }
 .warn-note:empty { display: none; }
@@ -284,7 +298,7 @@ footer button.ghost { font-size: 12.5px; padding: 3px 9px; margin-left: 6px; }
 .result:empty { display: none; }
 .result { margin-top: 13px; font-size: 14px; }
 .result .headline {
-  font-family: var(--serif); font-size: 27px; font-weight: 500;
+  font-size: 27px; font-weight: 500;
   letter-spacing: -0.01em; line-height: 1.25;
 }
 /* Rules above and below the verdict, carrying its colour and dissolving to
@@ -448,7 +462,7 @@ footer {
 
     <div class="step locked" data-n="4" id="rStep4">
       <h2>Where Do The Projects Go?</h2>
-      <p class="sub">Paths under the old home are rewritten for you. The rest need a decision.</p>
+      <p class="sub">Untick a project to leave it out. Paths under the old home are rewritten for you; the rest need a decision.</p>
       <div class="panel"><div id="rMapping" class="note">Inspect An Archive First.</div></div>
     </div>
 
@@ -515,6 +529,11 @@ let machine = null;
 // up here because checking a Claude folder refreshes the restore button while
 // the script is still loading.
 let mapping = {}, skipped = [], unresolved = [], inspected = false;
+// projects: the archive's project folders, as /api/mapping lists them.
+// leftOut: the folders unticked, by name. rowOwner: the project each mapping
+// row belongs to, so a left-out project's rows ask for nothing.
+let projects = [], rowOwner = {};
+const leftOut = new Set();
 // inspectRound drops an inspection the path changed under; inspectedPath is
 // the archive that was actually read, which is the one a restore must use.
 let inspectRound = 0, inspectedPath = '';
@@ -668,6 +687,7 @@ function setBusy(kind) {
     const keep = row.querySelector('.skip');
     if (keep) keep.disabled = !!kind;
   });
+  document.querySelectorAll('#rProjects input, #rProjects button').forEach(c => { c.disabled = !!kind; });
   refreshBackupStage();
   refreshRunState();
 }
@@ -1199,7 +1219,7 @@ function dropRestoreResult() {
 }
 
 function outstandingPaths() {
-  return unresolved.filter(p => !(p in mapping) && !skipped.includes(p));
+  return unresolved.filter(p => !isLeftOut(p) && !(p in mapping) && !skipped.includes(p));
 }
 
 function showRestoreResult(job, attached) {
@@ -1223,6 +1243,7 @@ function showRestoreResult(job, attached) {
     '<div class="kv">' +
       '<div>Files Rewritten<b>' + Number(r.FilesRewritten || 0).toLocaleString() + '</b></div>' +
       '<div>Project Folders Renamed<b>' + Number(r.FoldersRenamed || 0).toLocaleString() + '</b></div>' +
+      (r.ProjectsLeftOut ? '<div>Projects Left Out<b>' + Number(r.ProjectsLeftOut).toLocaleString() + '</b></div>' : '') +
       '<div>Existing Files Kept Aside<b>' + Number(r.ReplacedCount || 0).toLocaleString() + '</b></div></div>' +
     (r.ReplacedCount ? note('Files That Were Already Here And Differed Are Kept In <span class="detail">' + esc(r.ReplacedDir) + '</span>') : '') +
     warnNote(warnings) +
@@ -1403,6 +1424,7 @@ function resetInspection() {
   inspected = false;
   inspectedPath = '';
   mapping = {}; skipped = []; unresolved = [];
+  projects = []; rowOwner = {}; leftOut.clear();
   $('rInfo').textContent = 'Inspect An Archive First.';
   $('rMapping').textContent = 'Inspect An Archive First.';
   ['rStep3', 'rStep4', 'rStep5'].forEach(id => $(id).classList.add('locked'));
@@ -1429,7 +1451,7 @@ $('rInspect').onclick = async () => {
     $('rInfo').innerHTML =
       '<div>Taken <b>' + esc(when) + '</b>' + (m.sourceHost ? ' On ' + esc(m.sourceHost) : '') + '</div>' +
       '<div class="kv"><div>Entries<b>' + Number(info.EntryCount || 0).toLocaleString() + '</b></div>' +
-      '<div>Projects<b>' + (m.projectPaths || []).filter(Boolean).length + '</b></div>' +
+      '<div>Projects<b id="rProjectCount">' + (m.projectPaths || []).filter(Boolean).length + '</b></div>' +
       '<div>Home Was<b style="font-size:13px">' + esc(m.sourceHome) + '</b></div></div>' +
       '<div class="note" style="margin-top:10px">' +
         (m.sources || []).map(s => esc(s.id) + ' ' + Number(s.files || 0).toLocaleString()).join(' &nbsp;·&nbsp; ') + '</div>';
@@ -1451,7 +1473,12 @@ async function loadMapping(path, round) {
     method: 'POST', body: JSON.stringify({ path: path })
   });
   if (round !== inspectRound) return;
-  mapping = {}; skipped = []; unresolved = [];
+  mapping = {}; skipped = []; unresolved = []; rowOwner = {};
+  projects = data.Projects || [];
+  leftOut.clear();
+  // The folders Claude Code lists as projects, which is what can be left out.
+  // The manifest's path count also holds paths that only have a record.
+  if (projects.length && $('rProjectCount')) $('rProjectCount').textContent = projects.length.toLocaleString();
   inspected = true;
   inspectedPath = path;
   const box = $('rMapping');
@@ -1464,33 +1491,38 @@ async function loadMapping(path, round) {
   // files go.
   const rows = data.Rows || [];
   if (!rows.length) {
-    box.innerHTML = '<div class="note good">The home directory is unchanged, so nothing needs remapping.</div>';
+    box.innerHTML = '<div class="note good" style="margin-bottom:10px">The home directory is unchanged, so nothing needs remapping.</div>';
+    const chooser = projectChooser();
+    if (chooser) box.appendChild(chooser);
     setStage('restore', 4);
-    refreshRunState();
+    applyProjectChoice();
     return;
   }
 
-  const decisions = rows.filter(r => !r.Resolved).length;
   const intro = document.createElement('div');
   intro.className = 'note';
   intro.style.marginBottom = '12px';
   intro.innerHTML = (data.RemapNeeded
       ? 'Home Moved From <code>' + esc(data.SourceHome) + '</code> To <code>' + esc(data.TargetHome) + '</code>.'
-      : 'The Home Directory Is Unchanged.') +
-    (decisions ? ' ' + decisions + ' Path' + (decisions === 1 ? '' : 's') + ' Need' +
-      (decisions === 1 ? 's' : '') + ' A Decision.' : '');
+      : 'The Home Directory Is Unchanged.') + '<span id="rDecisions"></span>';
   box.appendChild(intro);
+  // Which projects come first: leaving one out takes its own paths off the
+  // list below.
+  const chooser = projectChooser();
+  if (chooser) box.appendChild(chooser);
 
   // The paths that need a decision come first. The ones rewritten for you can
   // run to dozens, and listed in full they buried the few that matter.
   const auto = document.createElement('details');
   auto.className = 'auto';
-  const automatic = rows.length - decisions;
-  auto.innerHTML = '<summary>' + automatic + ' Path' + (automatic === 1 ? '' : 's') + ' Rewritten Automatically</summary>';
+  auto.id = 'rAuto';
+  auto.innerHTML = '<summary></summary>';
 
   rows.forEach(row => {
     const d = document.createElement('div');
     d.className = 'map' + (row.Resolved ? '' : ' pending');
+    rowOwner[row.From] = row.Owner || '';
+    if (row.Owner) d.dataset.owner = row.Owner;
     if (row.Resolved) {
       mapping[row.From] = row.To;
       d.innerHTML = '<code>' + esc(row.From) + '</code><div class="to">&rarr; ' + esc(row.To) + '</div>';
@@ -1556,8 +1588,98 @@ async function loadMapping(path, round) {
     }
     box.appendChild(d);
   });
-  if (automatic) box.appendChild(auto);
+  if (auto.querySelector('.map')) box.appendChild(auto);
 
+  applyProjectChoice();
+}
+
+// The archive's projects, each ticked to begin with. Collapsed: the list can
+// run to dozens, and most restores bring everything back.
+function projectChooser() {
+  if (!projects.length) return null;
+  const wrap = document.createElement('details');
+  wrap.className = 'auto projects';
+  wrap.id = 'rProjects';
+  wrap.innerHTML = '<summary></summary>' +
+    '<div class="project-tools"><button class="ghost" data-pick="all">Select All</button>' +
+    '<button class="ghost" data-pick="none">Select None</button></div><div class="plist"></div>';
+  const list = wrap.querySelector('.plist');
+  projects.forEach(p => {
+    const label = document.createElement('label');
+    label.className = 'src proj';
+    const when = p.LastUsed ? new Date(p.LastUsed) : null;
+    const what = p.Sessions
+      ? Number(p.Sessions).toLocaleString() + ' Session' + (p.Sessions === 1 ? '' : 's')
+      : 'Memory Only';
+    label.innerHTML =
+      '<input type="checkbox" checked>' +
+      '<span class="name"><code>' + esc(p.Path || p.Dir) + '</code>' +
+        (p.Path ? '' : ' <span class="unknown">Path Not Recorded</span>') + '</span>' +
+      '<span class="meta">' + what + ' · ' + size(p.Bytes) +
+        (when && !isNaN(when) ? ' · ' + esc(when.toLocaleDateString()) : '') + '</span>';
+    const tick = label.querySelector('input');
+    tick.dataset.dir = p.Dir;
+    tick.disabled = !!busy;
+    // A changed choice makes a result shown below out of date, as a changed
+    // target does.
+    tick.onchange = () => {
+      if (tick.checked) leftOut.delete(p.Dir); else leftOut.add(p.Dir);
+      dropRestoreResult();
+      applyProjectChoice();
+    };
+    list.appendChild(label);
+  });
+  wrap.querySelectorAll('.project-tools button').forEach(b => {
+    b.disabled = !!busy;
+    b.onclick = () => {
+      const all = b.dataset.pick === 'all';
+      list.querySelectorAll('input').forEach(c => {
+        c.checked = all;
+        if (all) leftOut.delete(c.dataset.dir); else leftOut.add(c.dataset.dir);
+      });
+      dropRestoreResult();
+      applyProjectChoice();
+    };
+  });
+  return wrap;
+}
+
+function isLeftOut(path) {
+  const owner = rowOwner[path];
+  return !!owner && leftOut.has(owner);
+}
+
+// Everything on the page that follows the ticks: the rows of a left-out
+// project are hidden, and every count says what will actually happen.
+function applyProjectChoice() {
+  document.querySelectorAll('#rMapping .map[data-owner]').forEach(row => {
+    row.classList.toggle('hide', leftOut.has(row.dataset.owner));
+  });
+  document.querySelectorAll('#rProjects .src.proj').forEach(label => {
+    label.classList.toggle('off', !label.querySelector('input').checked);
+  });
+
+  const summary = document.querySelector('#rProjects summary');
+  if (summary) {
+    const n = projects.length, kept = n - leftOut.size;
+    summary.textContent =
+      n === 1 ? (kept ? 'The Only Project Will Be Restored' : 'The Only Project Is Left Out')
+      : kept === n ? 'All ' + n + ' Projects Will Be Restored'
+      : kept + ' Of ' + n + ' Projects Will Be Restored';
+  }
+
+  const auto = $('rAuto');
+  if (auto) {
+    const shown = [...auto.querySelectorAll('.map')].filter(r => !r.classList.contains('hide')).length;
+    auto.querySelector('summary').textContent = shown + ' Path' + (shown === 1 ? '' : 's') + ' Rewritten Automatically';
+    auto.classList.toggle('hide', shown === 0);
+  }
+
+  const decisions = $('rDecisions');
+  if (decisions) {
+    const n = unresolved.filter(p => !isLeftOut(p)).length;
+    decisions.textContent = n ? ' ' + n + ' Path' + (n === 1 ? '' : 's') + ' Need' + (n === 1 ? 's' : '') + ' A Decision.' : '';
+  }
   refreshRunState();
 }
 
@@ -1619,13 +1741,21 @@ async function runRestore(force) {
   resetProgress(ui);
   $('rResult').innerHTML = '';
   addLine(ui.log, 'Starting', 'current');
+  // A left-out project's own rows were not asked about, so whatever was typed
+  // into them before it was unticked is not sent either. The paths rewritten
+  // automatically still are: other files may name them.
+  const sent = {};
+  Object.keys(mapping).forEach(from => {
+    if (!(unresolved.includes(from) && isLeftOut(from))) sent[from] = mapping[from];
+  });
   try {
     const { JobId } = await api('/api/restore', {
       method: 'POST',
       body: JSON.stringify({
-        archive: inspectedPath, mapping: mapping,
-        skipped: skipped, target: restoreTarget(),
+        archive: inspectedPath, mapping: sent,
+        skipped: skipped.filter(p => !isLeftOut(p)), target: restoreTarget(),
         claudeDir: claude.r ? claude.r.ConfigDir : '',
+        excludeProjects: [...leftOut],
         force: !!force
       })
     });
