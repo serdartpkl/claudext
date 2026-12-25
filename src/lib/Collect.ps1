@@ -13,7 +13,8 @@ function Copy-Source {
         cannot be read, and a folder that cannot be listed; each is added to
         -Skipped, so the caller can say which. None aborts gigabytes of work —
         the manifest records what was actually staged, so the archive stays
-        self-consistent either way.
+        self-consistent either way. A full drive does abort: every later file
+        would fail the same way, and a backup of whatever still fit is not one.
 
         -Outcome, when given, is filled with what was found at the moment of
         the copy: Found, and IsFile. A measurement taken minutes earlier can
@@ -32,7 +33,14 @@ function Copy-Source {
         [scriptblock]$OnFile,
         # Collects what could not be copied, with the reason.
         [System.Collections.Generic.List[string]]$Skipped,
-        [hashtable]$Outcome
+        [hashtable]$Outcome,
+        # Only files whose name matches one of these; every file when empty.
+        [string[]]$Include = @(),
+        # Collects what -Exclude left out.
+        [System.Collections.Generic.List[string]]$Withheld,
+        # Filled with the checksum of every file as it was read from the
+        # source, by the path of its copy: @{ Crc; Length }.
+        [System.Collections.IDictionary]$Checksums
     )
 
     if ($null -ne $Outcome) { $Outcome.Found = $false; $Outcome.IsFile = $false }
@@ -43,11 +51,20 @@ function Copy-Source {
     $copyOne = {
         param($From, $To)
         try {
-            [System.IO.File]::Copy($From, $To, $true)
+            $length = 0L
+            $crc = [ClaudExt.Integrity]::CopyFile($From, $To, [ref]$length)
             [System.IO.File]::SetLastWriteTimeUtc($To, [System.IO.File]::GetLastWriteTimeUtc($From))
+            # A script stays executable. The call is there from .NET 7 on.
+            if (-not $IsWindows -and [System.IO.File].GetMethod('SetUnixFileMode', [type[]]@([string], [System.IO.File].Assembly.GetType('System.IO.UnixFileMode')))) {
+                [System.IO.File]::SetUnixFileMode($To, [System.IO.File]::GetUnixFileMode($From))
+            }
+            if ($null -ne $Checksums) { $Checksums[$To] = @{ Crc = $crc; Length = $length } }
             return $true
         }
         catch {
+            if (Test-ClaudExtDiskFull $_) { throw "The drive is full: $(($_.Exception.InnerException ?? $_.Exception).Message)" }
+            # A copy that broke off half way is no copy.
+            try { if ([System.IO.File]::Exists($To)) { [System.IO.File]::Delete($To) } } catch { }
             if ($null -ne $Skipped) {
                 $why = if (-not [System.IO.File]::Exists($From)) { 'gone before it could be copied' }
                        else { $_.Exception.InnerException.Message ?? $_.Exception.Message }
@@ -71,7 +88,7 @@ function Copy-Source {
 
     $copied = 0
     $bytes = 0L
-    Get-ClaudExtSourceFiles -Root $item.FullName -Exclude $Exclude -ExcludeTop $ExcludeTop -Skipped $Skipped |
+    Get-ClaudExtSourceFiles -Root $item.FullName -Exclude $Exclude -ExcludeTop $ExcludeTop -Skipped $Skipped -Include $Include -Withheld $Withheld |
         ForEach-Object {
             $relative = $_.FullName.Substring($root.Length).TrimStart('\', '/')
             $destination = Join-Path $TargetDir $relative

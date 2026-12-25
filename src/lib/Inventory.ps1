@@ -207,13 +207,17 @@ function New-InventoryReport {
         -PluginsOnly is for a Claude folder that is not this machine's (an old
         disk mounted here): what this machine has installed says nothing about
         the machine that folder came from, so only its plugins are listed.
+
+        -Withheld names the files a backup left out because they look like
+        secrets, so the person can put them back by hand.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$OutputPath,
         # Where Claude Code keeps its files, for the list of enabled plugins.
         [AllowEmptyString()][string]$ClaudeDir,
-        [switch]$PluginsOnly
+        [switch]$PluginsOnly,
+        [string[]]$Withheld = @()
     )
 
     $platform = Get-ClaudExtPlatform
@@ -278,6 +282,16 @@ function New-InventoryReport {
         foreach ($p in $plugins) {
             $lines.Add("| $(& $cell $p.Plugin) | $(& $cell $p.Marketplace) | $(& $cell $p.Source) |")
         }
+    }
+
+    if ($Withheld.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('## Left out of the archive')
+        $lines.Add('')
+        $lines.Add('These look like they hold a secret, so they are not in the archive, which is not')
+        $lines.Add('encrypted. Copy the ones you need by hand. Only their names were read.')
+        $lines.Add('')
+        foreach ($path in $Withheld) { $lines.Add("- ``$path``") }
     }
 
     foreach ($c in $collectors) {

@@ -15,14 +15,21 @@ function Get-ClaudExtSourceFiles {
         is part of what the user sees there — except when it leads back into
         a folder already on the way down, which would never end. What cannot
         be listed or followed is added to -Skipped with the reason, like a
-        file that cannot be read, rather than silently left out.
+        file that cannot be read, rather than silently left out. What -Exclude
+        leaves out is added to -Withheld, so a person can be told.
+
+        -Include, when given, takes only files whose name matches one of its
+        patterns. A half-written file a restore left when it was cut short is
+        never taken.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Root,
         [string[]]$Exclude = @(),
         [string[]]$ExcludeTop = @(),
-        [System.Collections.Generic.List[string]]$Skipped
+        [System.Collections.Generic.List[string]]$Skipped,
+        [string[]]$Include = @(),
+        [System.Collections.Generic.List[string]]$Withheld
     )
 
     $note = { param($Path, $Why) if ($null -ne $Skipped) { $Skipped.Add("$Path ($Why)") } }
@@ -71,9 +78,18 @@ function Get-ClaudExtSourceFiles {
                 foreach ($pattern in $ExcludeTop) { if ($entry.Name -like $pattern) { $skip = $true; break } }
                 if ($skip) { continue }
             }
-            if (& $isExcluded $entry) { continue }
+            if (& $isExcluded $entry) {
+                if ($null -ne $Withheld) { $Withheld.Add($entry.FullName) }
+                continue
+            }
 
-            if ($entry -is [System.IO.FileInfo]) { $entry; continue }
+            if ($entry -is [System.IO.FileInfo]) {
+                if ($entry.Name -match '^\.claudext-\d+-\d+\.new$|\.claudext-new$') { continue }
+                $wanted = $Include.Count -eq 0
+                foreach ($pattern in $Include) { if ($entry.Name -like $pattern) { $wanted = $true; break } }
+                if ($wanted) { $entry }
+                continue
+            }
 
             $real = [System.IO.Path]::Combine($current.Real, $entry.Name)
             $chain = $current.Chain
@@ -106,7 +122,8 @@ function Get-SourceStat {
         [Parameter(Mandatory)][AllowEmptyString()][string]$Path,
         [string[]]$Exclude = @(),
         [string[]]$ExcludeTop = @(),
-        [System.Collections.Generic.List[string]]$Skipped
+        [System.Collections.Generic.List[string]]$Skipped,
+        [string[]]$Include = @()
     )
 
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) {
@@ -126,7 +143,7 @@ function Get-SourceStat {
     # path segments cut from absolute FullName values.
     $count = 0
     $bytes = [long]0
-    Get-ClaudExtSourceFiles -Root $item.FullName -Exclude $Exclude -ExcludeTop $ExcludeTop -Skipped $Skipped |
+    Get-ClaudExtSourceFiles -Root $item.FullName -Exclude $Exclude -ExcludeTop $ExcludeTop -Skipped $Skipped -Include $Include |
         ForEach-Object {
             $count++
             $bytes += $_.Length

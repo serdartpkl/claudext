@@ -55,7 +55,7 @@ $result = Invoke-ClaudExtBackup -Destination $Destination -ManifestPath $Manifes
 $outsideHome = @($result.ProjectPaths | Where-Object { -not (Test-PathWithinRoot -Path $_ -Root $result.SourceHome) })
 if ($outsideHome.Count -gt 0) {
     Write-Host ''
-    Write-Host "$($outsideHome.Count) project paths live outside the home directory and will need manual mapping on restore:" -ForegroundColor Yellow
+    Write-Host "$($outsideHome.Count) project path(s) live outside the home directory. A restore asks where each one lives then:" -ForegroundColor Yellow
     foreach ($p in $outsideHome) { Write-Host "    $p" -ForegroundColor Yellow }
 }
 
@@ -75,6 +75,9 @@ if ($result.Tool) {
 }
 if (@($result.Skipped).Count -gt 0) {
     Write-Host "  $(@($result.Skipped).Count) item(s) could not be copied (listed above)." -ForegroundColor Yellow
+}
+if (@($result.Withheld).Count -gt 0) {
+    Write-Host "  $(@($result.Withheld).Count) item(s) that look like secrets were left out; INVENTORY.md in the archive lists them." -ForegroundColor Yellow
 }
 if (@($result.Warnings).Count -gt 0) {
     Write-Host "  $(@($result.Warnings).Count) warning(s), listed above." -ForegroundColor Yellow

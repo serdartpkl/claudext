@@ -49,7 +49,13 @@ param(
     # shell ends the command at a bare ';'). Their sessions, memory, project
     # records and prompts are not restored, and nothing is asked about where
     # they live now.
-    [string[]]$ExcludeProject = @()
+    [string[]]$ExcludeProject = @(),
+    # Claude Code deletes sessions unused for longer than cleanupPeriodDays (30
+    # unless settings.json says otherwise) when it starts. This raises that
+    # period to a year at least, longer when a session is older or this machine
+    # kept them longer. Without it you are asked when it matters, or with -Yes
+    # only warned.
+    [switch]$KeepOldSessions
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,7 +99,7 @@ if ($backupManifest.platform -ne (Get-ClaudExtPlatform)) {
 }
 
 $mapping = @{}
-$mappingTable = Invoke-ApiMapping -Parameters @{ Path = $Archive }
+$mappingTable = Invoke-ApiMapping -Parameters @{ Path = $Archive; ClaudeDir = $ClaudeDir }
 if (-not $mappingTable.Ok) { throw $mappingTable.Error }
 $table = @($mappingTable.Data.Rows)
 $projects = @($mappingTable.Data.Projects)
@@ -146,6 +152,10 @@ if ($mappingTable.Data.RemapNeeded) {
 elseif ($table.Count -eq 0) {
     Write-Host 'Home directories match - no remapping needed.' -ForegroundColor Green
 }
+else {
+    Write-Host ''
+    Write-Host 'Home directories match. These folders are outside it:'
+}
 
 if ($table.Count -gt 0) {
     $resolved = @($table | Where-Object Resolved)
@@ -165,16 +175,24 @@ if ($table.Count -gt 0) {
     $unresolved = @($table | Where-Object { -not $_.Resolved -and -not ($_.Owner -and $leftOut.Contains($_.Owner)) })
     if ($unresolved.Count -gt 0) {
         Write-Host ''
-        Write-Host '  Could not be inferred - decide where each one lives now:' -ForegroundColor Yellow
+        Write-Host '  Outside the home, so not inferred - where does each one live now?' -ForegroundColor Yellow
         foreach ($e in $unresolved) {
             Write-Host ''
             if ($e.Kind -eq 'auto-memory') { Write-Host '    Auto memory folder, where the archive says it was:' -ForegroundColor Cyan }
             Write-Host "    $($e.From)"
+            # A dry run shows what a restore would ask, and asks nothing.
+            if ($DryRun -and -not $Yes) {
+                if ($e.Suggested -and $e.Suggested -ceq $e.From) { Write-Host '      a restore suggests keeping it: that folder is on this machine too' }
+                elseif ($e.Suggested) { Write-Host "      a restore suggests $($e.Suggested)" }
+                else { Write-Host '      a restore will ask' }
+                continue
+            }
             # A path kept where it was maps to itself, so a mapping of its
             # parent cannot carry it along.
             if ($Yes) {
                 if ($e.Suggested) {
-                    Write-Host "      -> $($e.Suggested) (the home mapping; -Yes was given)" -ForegroundColor Yellow
+                    if ($e.Suggested -ceq $e.From) { Write-Host '      kept: that folder is on this machine too' }
+                    else { Write-Host "      -> $($e.Suggested) (the home mapping; -Yes was given)" -ForegroundColor Yellow }
                     $mapping[$e.From] = $e.Suggested
                 }
                 elseif ($e.Kind -eq 'auto-memory') {
@@ -187,7 +205,8 @@ if ($table.Count -gt 0) {
                 }
                 continue
             }
-            $prompt = if ($e.Suggested) { "      New full path (Enter takes $($e.Suggested), '-' keeps the old path)" }
+            $prompt = if ($e.Suggested -and $e.Suggested -ceq $e.From) { '      New full path (Enter keeps it: that folder is on this machine too)' }
+                      elseif ($e.Suggested) { "      New full path (Enter takes $($e.Suggested), '-' keeps the old path)" }
                       else { '      New full path (blank keeps the old path as it is)' }
             while ($true) {
                 $answer = ([string](Read-Host $prompt)).Trim()
@@ -209,13 +228,28 @@ if ($table.Count -gt 0) {
     Write-Host ''
     $moving = @($mapping.Keys | Where-Object { $mapping[$_] -cne $_ }).Count
     Write-Host "$moving mappings will be applied."
-    if (-not $Yes) {
+    if (-not $Yes -and -not $DryRun) {
         $confirm = Read-Host 'Proceed? (yes/no)'
         if ($confirm -ne 'yes') {
             Write-Host 'Aborted, nothing was written.' -ForegroundColor Yellow
             exit 1
         }
     }
+}
+
+$oldSessions = [int](($projects | Where-Object { -not $leftOut.Contains($_.Dir) } | Measure-Object -Property OldSessions -Sum).Sum)
+$losingHere = if ($TargetRoot) { 0 } else { [int]$mappingTable.Data.LosingHere }
+$shortensFrom = if ($TargetRoot) { 0 } else { [int]$mappingTable.Data.ShortensFrom }
+if ($oldSessions + $losingHere + $shortensFrom -gt 0) {
+    $period = $mappingTable.Data.Retention.Days
+    Write-Host ''
+    if ($oldSessions -gt 0) { Write-Host "$oldSessions session(s) were last used more than $period days ago. Claude Code deletes such sessions when it starts." -ForegroundColor Yellow }
+    if ($shortensFrom -gt 0) { Write-Host "This machine keeps sessions for $shortensFrom days, the archived settings for $period." -ForegroundColor Yellow }
+    if ($losingHere -gt 0) { Write-Host "That would cost $losingHere session(s) already here at the next start." -ForegroundColor Yellow }
+    if (-not $KeepOldSessions -and -not $Yes -and -not $DryRun) {
+        $KeepOldSessions = (Read-Host 'Keep them, by raising cleanupPeriodDays in settings.json? (yes/no)') -eq 'yes'
+    }
+    elseif (-not $KeepOldSessions) { Write-Host 'Add -KeepOldSessions to keep them.' -ForegroundColor Yellow }
 }
 
 if ($DryRun) {
@@ -250,6 +284,7 @@ $restoreArgs = @{
     Archive = $Archive; Mapping = $mapping; ManifestPath = $ManifestPath
     ClaudeDir = $ClaudeDir; TargetRoot = $TargetRoot; OnStep = $onStep
     ExcludeProject = @($leftOut)
+    KeepOldSessions = $KeepOldSessions
 }
 if ($WorkDir) { $restoreArgs.WorkDir = $WorkDir }
 $result = Invoke-ClaudExtRestore @restoreArgs
@@ -263,6 +298,13 @@ else {
     foreach ($m in $result.Mismatches) {
         Write-Host "  $($m.Id): expected $($m.Expected), restored $($m.Actual)" -ForegroundColor Red
     }
+    if (@($result.Damaged).Count -gt 0) {
+        Write-Host "  $(@($result.Damaged).Count) file(s) are damaged inside the archive itself. Try another copy of it." -ForegroundColor Red
+    }
+}
+if ($result.SessionsAtRisk -gt 0) {
+    Write-Host ''
+    Write-Host "Before you start Claude Code: it would delete $($result.SessionsAtRisk) of the restored sessions (see the warning above)." -ForegroundColor Yellow
 }
 
 if ($result.ReplacedCount -gt 0) {

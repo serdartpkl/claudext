@@ -37,7 +37,11 @@ function New-BackupArchive {
     $partial = $ArchivePath + '.partial'
     if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
     try {
-        $zip = [System.IO.Compression.ZipFile]::Open($partial, [System.IO.Compression.ZipArchiveMode]::Create)
+        # The stream is held here, not by the zip, so it can be flushed out of
+        # the system's cache and onto the drive before it is closed: a backup
+        # drive is often unplugged the moment the page says it is done.
+        $stream = [System.IO.FileStream]::new($partial, 'Create', 'ReadWrite', 'Read')
+        $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create, $true)
         try {
             $written = 0L
             $index = 0
@@ -52,7 +56,9 @@ function New-BackupArchive {
                 if ($OnProgress -and $index % 25 -eq 0) { & $OnProgress ($written / $totalBytes) }
             }
         }
-        finally { $zip.Dispose() }
+        finally {
+            try { $zip.Dispose(); $stream.Flush($true) } finally { $stream.Dispose() }
+        }
     }
     catch {
         Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
@@ -77,6 +83,8 @@ function New-BackupArchive {
 
     [pscustomobject]@{
         EntryCount = $entryCount
+        # The files it set out to take, whatever became of the folder since.
+        FileCount  = $files.Count
         Bytes      = (Get-Item -LiteralPath $ArchivePath).Length
     }
 }
@@ -84,30 +92,69 @@ function New-BackupArchive {
 function Test-BackupArchive {
     <#
     .SYNOPSIS
-        Verifies an archive opens and reports its entry count.
+        Verifies an archive opens, and reports its entry count and the room its
+        files take unpacked.
     .DESCRIPTION
         Called before anything is written to the target system: nothing is
         restored from an archive that does not open.
+
+        Opening reads only the list at the end of the file, which says nothing
+        about the files themselves. With -Content every one of them is unpacked
+        in memory and compared with the checksum recorded for it, and Damaged
+        names those that do not match. A backup is not done until that has been
+        read back.
+
+        A checksum in the archive vouches for the file the archive was made
+        from. -Expected holds the ones taken while reading the sources, by
+        entry name, so a copy that went bad on its way there is found too, and
+        Missing names the files that were copied and are not in the archive.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$ArchivePath)
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [switch]$Content,
+        [System.Collections.IDictionary]$Expected,
+        # Called as ($fraction) while -Content reads.
+        [scriptblock]$OnProgress
+    )
 
-    if ([string]::IsNullOrWhiteSpace($ArchivePath)) {
-        return [pscustomobject]@{ Valid = $false; EntryCount = 0; Error = 'No archive selected.' }
-    }
+    $unusable = { param($why) [pscustomobject]@{ Valid = $false; EntryCount = 0; Bytes = 0L; Largest = 0L; Damaged = @(); Missing = @(); Error = $why } }
+    if ([string]::IsNullOrWhiteSpace($ArchivePath)) { return & $unusable 'No archive selected.' }
     $ArchivePath = Resolve-ClaudExtFullPath $ArchivePath
-    if (Test-Path -LiteralPath $ArchivePath -PathType Container) {
-        return [pscustomobject]@{ Valid = $false; EntryCount = 0; Error = 'That is a folder, not an archive.' }
-    }
-    if (-not (Test-Path -LiteralPath $ArchivePath)) {
-        return [pscustomobject]@{ Valid = $false; EntryCount = 0; Error = 'Archive not found.' }
-    }
+    if (Test-Path -LiteralPath $ArchivePath -PathType Container) { return & $unusable 'That is a folder, not an archive.' }
+    if (-not (Test-Path -LiteralPath $ArchivePath)) { return & $unusable 'Archive not found.' }
 
     try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
-        try { $count = @($zip.Entries | Where-Object { $_.Name }).Count }
+        try {
+            $files = @($zip.Entries | Where-Object { $_.Name })
+            $bytes = 0L
+            $largest = 0L
+            foreach ($e in $files) { $bytes += $e.Length; if ($e.Length -gt $largest) { $largest = $e.Length } }
+            $damaged = [System.Collections.Generic.List[string]]::new()
+            $missing = @()
+            if ($Expected) {
+                $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                foreach ($e in $files) { [void]$names.Add($e.FullName) }
+                $missing = @($Expected.Keys | Where-Object { -not $names.Contains($_) } | Sort-Object)
+            }
+            if ($Content) {
+                $done = 0L
+                $index = 0
+                foreach ($e in $files) {
+                    $want = if ($Expected) { $Expected[$e.FullName] }
+                    if (($want -and ($want.Crc -ne $e.Crc32 -or $want.Length -ne $e.Length)) -or
+                        -not [ClaudExt.Integrity]::EntryIsIntact($e)) { $damaged.Add($e.FullName) }
+                    $done += $e.Length
+                    $index++
+                    if ($OnProgress -and $index % 25 -eq 0) { & $OnProgress ($done / [math]::Max(1L, $bytes)) }
+                }
+            }
+        }
         finally { $zip.Dispose() }
-        [pscustomobject]@{ Valid = $true; EntryCount = $count; Error = '' }
+        [pscustomobject]@{
+            Valid = $true; EntryCount = $files.Count; Bytes = $bytes; Largest = $largest; Damaged = $damaged.ToArray(); Missing = $missing; Error = ''
+        }
     }
     catch {
         # The raw text here is a nested .NET message — 'Exception calling
@@ -119,7 +166,7 @@ function Test-BackupArchive {
             'Central Directory|End of Central|not a valid|corrupt' { 'That file is not a zip archive.'; break }
             default                       { 'Archive is not usable.' }
         }
-        [pscustomobject]@{ Valid = $false; EntryCount = 0; Error = $reason }
+        & $unusable $reason
     }
 }
 
@@ -127,6 +174,16 @@ function Expand-BackupArchive {
     <#
     .SYNOPSIS
         Extracts an archive into a target directory, returning the file count.
+    .DESCRIPTION
+        Every file is compared with the checksum the archive recorded for it.
+        .NET does not do that by itself: a damaged session would be written out
+        and counted like any other. A file that does not match is removed again
+        and added to -Damaged; without that list it stops the extraction.
+
+        An entry that is fine and still cannot be unpacked — a virus scanner
+        holds or removes the new file — costs only itself: it is tried again a
+        few times and then added to -Blocked with the reason. A full drive
+        stops everything.
     #>
     [CmdletBinding()]
     [OutputType([int])]
@@ -134,7 +191,11 @@ function Expand-BackupArchive {
         [Parameter(Mandatory)][string]$ArchivePath,
         [Parameter(Mandatory)][string]$TargetDir,
         # Called as ($fraction) while entries are extracted.
-        [scriptblock]$OnProgress
+        [scriptblock]$OnProgress,
+        # Collects the names of files that are not what was archived.
+        [System.Collections.Generic.List[string]]$Damaged,
+        # Collects 'name|reason' of files this machine would not let be written.
+        [System.Collections.Generic.List[string]]$Blocked
     )
 
     $ArchivePath = Resolve-ClaudExtFullPath $ArchivePath
@@ -172,9 +233,37 @@ function Expand-BackupArchive {
             }
 
             [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($destination))
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
+            $why = ''
+            $entryIntact = $null
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+                $why = ''
+                try {
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
+                    if ([ClaudExt.Integrity]::FileMatches($destination, $entry.Crc32, $entry.Length)) { break }
+                    $why = 'it did not read back as it was written'
+                }
+                catch {
+                    if (Test-ClaudExtDiskFull $_) { throw }
+                    $why = ($_.Exception.InnerException ?? $_.Exception).Message
+                }
+                # The archive's fault, or this machine's?
+                if ($null -eq $entryIntact) { $entryIntact = [ClaudExt.Integrity]::EntryIsIntact($entry) }
+                if (-not $entryIntact) { break }
+                Start-Sleep -Milliseconds (200 * $attempt)
+            }
             $done += $entry.Length
-            $index++
+            if (-not $why) { $index++ }
+            else {
+                try { if ([System.IO.File]::Exists($destination)) { [System.IO.File]::Delete($destination) } } catch { }
+                if (-not $entryIntact) {
+                    if ($null -eq $Damaged) { throw "The archive is damaged: '$($entry.FullName)' is not what was archived." }
+                    $Damaged.Add($entry.FullName)
+                }
+                else {
+                    if ($null -eq $Blocked) { throw "'$($entry.FullName)' could not be unpacked: $why" }
+                    $Blocked.Add("$($entry.FullName)|$why")
+                }
+            }
             if ($OnProgress -and $index % 25 -eq 0) { & $OnProgress ($done / $totalBytes) }
         }
     }

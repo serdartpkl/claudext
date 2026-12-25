@@ -10,7 +10,7 @@
 # counts alone, reached the end during the copy, and sat there through the
 # archive — which on a large home is the longest wait of all.
 $script:BackupPlan = [ordered]@{
-    measure = 6; paths = 2; copy = 40; inventory = 6; archive = 38; verify = 5; finish = 3
+    measure = 6; paths = 2; copy = 36; inventory = 5; archive = 36; verify = 12; finish = 3
 }
 $script:RestorePlan = [ordered]@{
     verify = 3; extract = 40; restore = 52; compare = 5
@@ -81,9 +81,12 @@ function Invoke-ClaudExtBackup {
         Collects the selected sources into a verified archive.
     .DESCRIPTION
         The whole extract sequence: measure, gather project paths, copy the
-        sources, build the inventory, write MANIFEST.json, zip, verify the entry
-        count, and place a copy of ClaudExt beside the archive so the backup can
-        be read on a machine that has been wiped.
+        sources, build the inventory, write MANIFEST.json, zip, read every file
+        in the archive back and compare it, and place a copy of ClaudExt beside
+        the archive so the backup can be read on a machine that has been wiped.
+
+        Refused before anything is copied when the destination plainly has no
+        room for it.
 
         The manifest records what was staged, not what was measured beforehand.
         Claude Code keeps writing while this runs; counts taken before the copy
@@ -160,7 +163,7 @@ function Invoke-ClaudExtBackup {
     $measured = 0
     $measurements = @{}
     foreach ($s in $measurable) {
-        $stat = Get-SourceStat -Path $s.Path -Exclude $s.Exclude -ExcludeTop $s.ExcludeTop
+        $stat = Get-SourceStat -Path $s.Path -Exclude $s.Exclude -ExcludeTop $s.ExcludeTop -Include $s.Include
         $measurements[$s.Id] = $stat
         $measured++
         Write-OperationStep @step -Phase 'measure' -Fraction ($measured / $measurable.Count) `
@@ -187,6 +190,11 @@ function Invoke-ClaudExtBackup {
                                        -WarningVariable pathWarnings -WarningAction SilentlyContinue)
     foreach ($w in $pathWarnings) { & $warn 'paths' ([string]$w.Message) }
     $projectDirs = Get-ProjectDirectoryMap -ProjectsRoot $projectsRoot -ProjectPaths $projectPaths
+    $plugins = @(Get-ChildItem -LiteralPath $projectsRoot -Directory -Force -ErrorAction SilentlyContinue |
+                 Where-Object { $name = $_.Name; @($leftOut | Where-Object { $name -like $_ }).Count -gt 0 } | ForEach-Object Name)
+    if ($plugins.Count -gt 0) {
+        Write-OperationStep @step -Phase 'paths' -Message "Left Out, The claude-mem Plugin's Own Sessions: $(@($plugins | Select-Object -First 3) -join ', ')$(if ($plugins.Count -gt 3) { " And $($plugins.Count - 3) More" })"
+    }
 
     # Whose home the records were written under. For this machine's own
     # Claude folder, this machine's. For another machine's, the one its
@@ -216,12 +224,22 @@ function Invoke-ClaudExtBackup {
     }
 
     $totalBytes = [math]::Max(1L, [long](@($measurements.Values) | Measure-Object -Property ByteCount -Sum).Sum)
+    # A plain copy of everything first, then the archive beside it, which for
+    # sessions comes to about 40% of that.
+    $room = Test-ClaudExtRoom -Needs @(@{ Path = $Destination; Sure = $totalBytes; Likely = [long]($totalBytes * 1.5) })
+    if ($room.Problem) { throw "$($room.Problem) Nothing was written." }
+    if ($room.Warning) { & $warn 'paths' $room.Warning }
     $bytesBefore = 0L
     $onFile = {
         param($files, $bytes)
         Write-OperationStep @step -Phase 'copy' -Fraction (($bytesBefore + $bytes) / $totalBytes)
     }
     $skipped = [System.Collections.Generic.List[string]]::new()
+    $withheld = [System.Collections.Generic.List[string]]::new()
+    # The checksum of each file as it was read from its source, by where its
+    # copy sits. What the backup rewrites on the way is listed without one, so
+    # it is still missed when it goes missing.
+    $checksums = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $done = $false
 
     try {
@@ -245,15 +263,38 @@ function Invoke-ClaudExtBackup {
                 if ($s.Path -and (Test-Path -LiteralPath $s.Path -PathType Leaf)) {
                     $outcome = @{ Found = $true; IsFile = $true }
                     try {
-                        $null = Export-JsonPortableKeys -SourcePath $s.Path -PortableKeys $s.PortableKeys `
-                                    -DestinationPath (Join-Path $stagedDir (Split-Path -Leaf $s.Path))
+                        $merged = Join-Path $stagedDir (Split-Path -Leaf $s.Path)
+                        $null = Export-JsonPortableKeys -SourcePath $s.Path -PortableKeys $s.PortableKeys -DestinationPath $merged
+                        $checksums[$merged] = $null
                     }
                     catch { & $warn 'copy' "$($s.Label) not backed up: $($_.Exception.Message)" }
                 }
             }
             else {
                 $null = Copy-Source -Path $s.Path -TargetDir $stagedDir -Exclude $s.Exclude -ExcludeTop $s.ExcludeTop `
-                                    -OnFile $onFile -Skipped $skipped -Outcome $outcome
+                                    -OnFile $onFile -Skipped $skipped -Outcome $outcome -Include $s.Include -Withheld $withheld `
+                                    -Checksums $checksums
+                if ($s.KeepKeys) {
+                    # A record that cannot be read cannot be cleaned, so it
+                    # does not go into an archive nobody has encrypted.
+                    $elsewhere = 0
+                    $inside = $stagedDir + [System.IO.Path]::DirectorySeparatorChar
+                    foreach ($record in @($checksums.Keys | Where-Object { $_.StartsWith($inside, [System.StringComparison]::Ordinal) })) {
+                        $checksums[$record] = $null
+                        # Taken away already: the count below names it.
+                        if (-not [System.IO.File]::Exists($record)) { continue }
+                        $keep = $false
+                        try { $keep = ConvertTo-ClaudExtPortableRecord -Path $record -KeepKeys $s.KeepKeys; if (-not $keep) { $elsewhere++ } }
+                        catch { $skipped.Add("$(Split-Path -Leaf $record) ($($_.Exception.Message))") }
+                        if (-not $keep) {
+                            $checksums.Remove($record)
+                            Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    if ($elsewhere -gt 0) {
+                        Write-OperationStep @step -Phase 'copy' -Message "$($s.Label): $elsewhere Session(s) On Another Computer Left Out"
+                    }
+                }
             }
             $bytesBefore += $measuredStat.ByteCount
 
@@ -270,10 +311,40 @@ function Invoke-ClaudExtBackup {
             $more = if ($skipped.Count -gt 5) { " and $($skipped.Count - 5) more" } else { '' }
             & $warn 'copy' "$($skipped.Count) Item(s) Could Not Be Copied: $shown$more"
         }
+        if ($withheld.Count -gt 0) {
+            Write-OperationStep @step -Phase 'copy' -Fraction 1 `
+                -Message "$($withheld.Count) Item(s) Left Out As Possible Secrets, Listed In INVENTORY.md"
+        }
 
         Write-OperationStep @step -Phase 'inventory' -Message 'Building Inventory'
         $inv = New-InventoryReport -OutputPath (Join-Path $stage 'INVENTORY.md') -ClaudeDir $manifest.ClaudeDir `
-                                   -PluginsOnly:$manifest.Foreign
+                                   -PluginsOnly:$manifest.Foreign -Withheld $withheld.ToArray()
+
+        # Counted once more, now that the slow part is over: a virus scanner on
+        # the backup drive can take a copy away after it was made. The archive
+        # would then hold less than was copied, and agree with itself.
+        $gone = [System.Collections.Generic.List[string]]::new()
+        foreach ($copy in @($checksums.Keys)) {
+            if ([System.IO.File]::Exists($copy)) { continue }
+            $gone.Add($copy.Substring($stage.Length).TrimStart('\', '/'))
+            $checksums.Remove($copy)
+        }
+        foreach ($stat in @($stats)) {
+            $now = Get-SourceStat -Path (Join-Path $stage 'claude' $stat.Id)
+            if ($now.FileCount -lt $stat.FileCount -and -not ($gone | Where-Object { $_ -like "claude?$($stat.Id)?*" })) {
+                $gone.Add("$($stat.FileCount - $now.FileCount) file(s) of $($stat.Label ?? $stat.Id)")
+            }
+            $stat.FileCount = $now.FileCount
+            $stat.ByteCount = $now.ByteCount
+        }
+        $reportGone = {
+            param($Names)
+            foreach ($n in $Names) { $skipped.Add("$n (taken away after it was copied)") }
+            $shown = @($Names | Select-Object -First 5) -join '; '
+            $more = if (@($Names).Count -gt 5) { " and $(@($Names).Count - 5) more" } else { '' }
+            & $warn 'inventory' "$(@($Names).Count) Copied File(s) Disappeared From The Backup Drive And Are Not In The Archive: $shown$more. A Virus Scanner Is The Usual Reason; Let It Leave The Backup Folder Alone And Back Up Again."
+        }
+        if ($gone.Count -gt 0) { & $reportGone $gone }
 
         New-BackupManifestFile -StageDir $stage -Manifest $manifest -SourceStats @($stats) `
                                -ProjectPaths $projectPaths -ProjectDirs $projectDirs @origin | Out-Null
@@ -283,13 +354,22 @@ function Invoke-ClaudExtBackup {
         $archive = New-BackupArchive -SourceDir $stage -ArchivePath $archivePath -OnProgress $onArchive
 
         Write-OperationStep @step -Phase 'verify' -Message 'Verifying Archive'
-        $check = Test-BackupArchive -ArchivePath $archivePath
-        if (-not $check.Valid) { throw "Archive verification failed: $($check.Error)" }
-
-        $stagedFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force).Count
-        if ($check.EntryCount -ne $stagedFiles) {
-            throw "Archive holds $($check.EntryCount) entries but $stagedFiles files were staged."
+        $onVerify = { param($fraction) Write-OperationStep @step -Phase 'verify' -Fraction $fraction }
+        $expected = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+        foreach ($copy in $checksums.Keys) { $expected[$copy.Substring($stage.Length).TrimStart('\', '/').Replace('\', '/')] = $checksums[$copy] }
+        [ClaudExt.Integrity]::ForgetCached($archivePath)
+        $check = Test-BackupArchive -ArchivePath $archivePath -Content -Expected $expected -OnProgress $onVerify
+        $fault = if (-not $check.Valid) { $check.Error }
+                 elseif ($check.EntryCount -ne $archive.FileCount) { "it holds $($check.EntryCount) files but was made from $($archive.FileCount)." }
+                 elseif ($check.Damaged.Count -gt 0) {
+                     "$($check.Damaged.Count) file(s) did not read back as they were written: $(@($check.Damaged | Select-Object -First 3) -join ', '). The drive may be failing; try another one."
+                 }
+        if ($fault) {
+            # Under its own name it would pass for a backup.
+            try { Remove-Item -LiteralPath $archivePath -Force } catch { }
+            throw "The archive failed its check and was removed: $fault"
         }
+        if ($check.Missing.Count -gt 0) { & $reportGone $check.Missing }
         $done = $true
     }
     finally {
@@ -342,6 +422,7 @@ function Invoke-ClaudExtBackup {
         ToolFiles    = if ($tool) { $tool.Files } else { 0 }
         Tool         = $tool
         Skipped      = @($skipped)
+        Withheld     = @($withheld)
         Warnings     = @($warnings)
         SourceHome   = if ($origin.SourceHome) { $origin.SourceHome } else { Get-UserHome }
         Sources      = @($stats)
@@ -488,6 +569,11 @@ function Get-RestoreDecisionRows {
         those are ('auto-memory'; 'project' and 'home' for the rest), and
         Suggested what the home mapping would make of it.
 
+        A project outside the home is asked about whether or not the home
+        changed: the same user name on a new machine says nothing about its
+        drives. When its folder is there on this machine, the old path is the
+        suggestion.
+
         Owner names the archive's project folder a project row belongs to —
         its own, or the repository a worktree sits in — and is empty for the
         rest. A project left out of a restore needs no answer for its rows.
@@ -516,14 +602,21 @@ function Get-RestoreDecisionRows {
     }
 
     $rows = [System.Collections.Generic.List[object]]::new()
-    if ($remapNeeded) {
+    $table = if ($remapNeeded) { @(New-PathMapping -SourceHome $sourceHome -TargetHome $targetHome -ProjectPaths @($projects)) }
+             elseif ($sourceHome) {
+                 @($projects | Where-Object { $_ -and -not (ConvertTo-MappedPath -Path $_ -Mapping @{ $sourceHome = $sourceHome }) } |
+                   ForEach-Object { [pscustomobject]@{ From = $_; To = ''; Resolved = $false } })
+             }
+             else { @() }
+    if (@($table).Count -gt 0) {
         $dirsArgs = @{ BackupManifest = $BackupManifest }
         if ($PSBoundParameters.ContainsKey('ArchiveDirs')) { $dirsArgs.ArchiveDirs = $ArchiveDirs }
         $owners = New-ClaudExtProjectIndex -ProjectDirs (Get-ArchiveProjectDirs @dirsArgs) -SourceHome $sourceHome
-        foreach ($r in @(New-PathMapping -SourceHome $sourceHome -TargetHome $targetHome -ProjectPaths @($projects))) {
+        foreach ($r in $table) {
             $kind = if ((Get-ClaudExtPathKey $r.From) -eq $homeKey) { 'home' } else { 'project' }
             $rows.Add([pscustomobject]@{
-                From = $r.From; To = $r.To; Resolved = $r.Resolved; Suggested = ''
+                From = $r.From; To = $r.To; Resolved = $r.Resolved
+                Suggested = $(if (-not $r.Resolved -and (Test-ClaudExtFolderHere -Path $r.From)) { $r.From } else { '' })
                 Kind = $kind
                 Owner = $(if ($kind -eq 'project') { Find-ClaudExtProjectOwner -Index $owners -Path $r.From } else { '' })
             })
@@ -556,6 +649,30 @@ function Get-RestoreDecisionRows {
         RemapNeeded = $remapNeeded
         Rows        = @($rows)
     }
+}
+
+function Test-ClaudExtFolderHere {
+    <#
+    .SYNOPSIS
+        True when a path an archive recorded is a folder on this machine too.
+    .DESCRIPTION
+        Only a folder on a drive of this machine is looked for. The path comes
+        out of an archive nobody has agreed to restore yet: asking about a
+        share would make Windows sign in to whatever server it names, and a
+        server that is gone keeps the question waiting for the better part of
+        a minute. Windows reads a share in more spellings than '\\server', so
+        what is allowed is named, not what is refused.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    if ($IsWindows) {
+        if ($Path -notmatch '^[A-Za-z]:[\\/]') { return $false }
+        try { if ([System.IO.DriveInfo]::new($Path.Substring(0, 1)).DriveType -eq 'Network') { return $false } } catch { return $false }
+    }
+    elseif ($Path -notmatch '^/[^/]') { return $false }
+    return [System.IO.Directory]::Exists($Path)
 }
 
 function Test-ClaudExtMemoryDestination {
@@ -693,8 +810,23 @@ function Invoke-ClaudExtRestore {
         folder in the temp directory, and nothing of it is left afterwards.
 
         A project named in -ExcludeProject is left in the archive: its sessions
-        and memory, its records in ~/.claude.json and its prompt history. What
-        is left out by choice is not counted as missing.
+        and memory, its records in ~/.claude.json, its prompt history and its
+        entries in the desktop app's list. What is left out by choice is not
+        counted as missing.
+
+        Every file is compared with its checksum as it is unpacked. A damaged
+        one is not restored and is named; the rest are.
+
+        A session that went on here after the backup was taken — same id,
+        changed later, no shorter — is kept as it is: putting the archive's
+        copy over it would take it back to an earlier point.
+
+        Claude Code deletes sessions unused for longer than cleanupPeriodDays
+        when it starts. With -KeepOldSessions settings.json afterwards keeps
+        them for a year at least, longer when a session is older, and never
+        for less than it did here before. Without it the result warns when a
+        session would go, and when the archive's settings are the ones that
+        shorten the period.
     #>
     [CmdletBinding()]
     param(
@@ -714,7 +846,9 @@ function Invoke-ClaudExtRestore {
         # detected. It does not have to exist yet.
         [AllowEmptyString()][string]$ClaudeDir,
         # Project folders, by their name in the archive, to leave out.
-        [string[]]$ExcludeProject = @()
+        [string[]]$ExcludeProject = @(),
+        # Make sure cleanupPeriodDays keeps every session that is here now.
+        [switch]$KeepOldSessions
     )
 
     $Archive = Resolve-ClaudExtFullPath $Archive
@@ -741,15 +875,44 @@ function Invoke-ClaudExtRestore {
     $check = Test-BackupArchive -ArchivePath $Archive
     if (-not $check.Valid) { throw "Archive is not usable: $($check.Error)" }
 
+
     Initialize-ClaudExtWorkDir -Path $WorkDir -Owned:$tempWorkDir
     $extractedTree = Join-Path $WorkDir 'claude'
     try {
+        # Asked once the folder is empty: what a run that was cut short left in it
+        # is gone by now. Everything is unpacked into the work folder first. Each file leaves it as
+        # it is put in place, so on one drive the two never add up; on two, the
+        # second needs the same room again.
+        $claudeTarget = Resolve-RestoreTarget -Path (Get-ClaudeLocation -ConfigDir $ClaudeDir).ConfigDir -TargetRoot $TargetRoot
+        $workVolume = Get-ClaudExtFreeSpace -Path $WorkDir
+        $targetVolume = Get-ClaudExtFreeSpace -Path $claudeTarget
+        $sameVolume = $workVolume -and $targetVolume -and $workVolume.Volume -eq $targetVolume.Volume
+        # On a drive of its own the target certainly takes everything that is
+        # restored — unless some of it is there already.
+        $placed = $check.Bytes - (Get-ArchiveProjectBytes -ArchivePath $Archive -Dir $ExcludeProject)
+        $fresh = -not (Test-Path -LiteralPath (Join-Path $claudeTarget 'projects'))
+        $room = Test-ClaudExtRoom -Needs @(
+            @{ Path = $WorkDir; Sure = $check.Bytes; Likely = $check.Bytes }
+            @{ Path = $claudeTarget; Sure = $(if ($fresh -and -not $sameVolume) { $placed } else { 0L }); Likely = $(if ($sameVolume) { $check.Largest } else { $placed }) }
+        )
+        if ($room.Problem) { throw "$($room.Problem) Nothing was restored." }
+        # Said now, while stopping still helps.
+        if ($room.Warning) { Write-OperationStep @step -Phase 'verify' -Fraction 1 -Level 'warn' -Message $room.Warning }
+
+
         Write-OperationStep @step -Phase 'extract' -Message ("Extracting {0:N0} Entries" -f $check.EntryCount)
         $onExtract = { param($fraction) Write-OperationStep @step -Phase 'extract' -Fraction $fraction }
-        $extracted = Expand-BackupArchive -ArchivePath $Archive -TargetDir $WorkDir -OnProgress $onExtract
+        $damaged = [System.Collections.Generic.List[string]]::new()
+        $blockedRaw = [System.Collections.Generic.List[string]]::new()
+        $extracted = Expand-BackupArchive -ArchivePath $Archive -TargetDir $WorkDir -OnProgress $onExtract -Damaged $damaged -Blocked $blockedRaw
         $extractedSafe = [math]::Max(1, $extracted)
+        # Entries that are fine in the archive and could not be unpacked here.
+        $blocked = [ordered]@{}
+        foreach ($b in $blockedRaw) { $part = $b.Split('|', 2); $blocked[$part[0]] = $part[1] }
 
         $backupManifestPath = Join-Path $WorkDir 'MANIFEST.json'
+        if ($damaged -ccontains 'MANIFEST.json') { throw 'The archive is damaged: its MANIFEST.json cannot be read. Use another copy of it.' }
+        if ($blocked.Contains('MANIFEST.json')) { throw "MANIFEST.json could not be unpacked: $($blocked['MANIFEST.json'])" }
         if (-not (Test-Path -LiteralPath $backupManifestPath)) { throw 'MANIFEST.json missing from archive.' }
         $backupManifest = Read-ClaudExtJson -Path $backupManifestPath
 
@@ -782,6 +945,17 @@ function Invoke-ClaudExtRestore {
 
         $warnings = [System.Collections.Generic.List[string]]::new()
         $notes = [System.Collections.Generic.List[string]]::new()
+
+        # A schema 1 archive is compared with what it holds, counted now: the
+        # files leave this folder as they are restored.
+        $schema = [int]$backupManifest['schemaVersion']
+        $treeCounts = @{}
+        if ($schema -lt 2) {
+            foreach ($dir in @(Get-ChildItem -LiteralPath $extractedTree -Directory -Force -ErrorAction SilentlyContinue)) {
+                $treeCounts[$dir.Name] = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Force).Count
+            }
+            foreach ($name in @($damaged) + @($blocked.Keys)) { $part = $name.Split('/'); if ($part[0] -eq 'claude' -and $part.Count -gt 2) { $treeCounts[$part[1]] = 1 + [int]$treeCounts[$part[1]] } }
+        }
 
         # Projects left out by choice, matched by their folder's name in the
         # archive. A name the archive does not hold leaves nothing out, and
@@ -823,6 +997,30 @@ function Invoke-ClaudExtRestore {
                     [void]$skipFailed.Add($staged.FullName)
                 }
             }
+            # Nor does the desktop app list a session that was left behind.
+            foreach ($staged in @(Get-ChildItem -LiteralPath (Join-Path $extractedTree 'desktop-sessions') -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                $owner = Find-ClaudExtProjectOwner -Index $owners -Path (Get-ClaudExtRecordProjectPath -Path $staged.FullName)
+                if ($owner -and $leftOut.Contains($owner)) { [void]$skipChosen.Add($staged.FullName) }
+            }
+            # A file of a left-out project that could not be read is no loss.
+            foreach ($name in @($damaged) + @($blocked.Keys)) {
+                $part = $name.Split('/')
+                if ($part.Count -gt 3 -and $part[1] -eq 'transcripts' -and $leftOut.Contains($part[2])) {
+                    $chosenOut['transcripts'] = 1 + [int]$chosenOut['transcripts']
+                    [void]$damaged.Remove($name)
+                    $blocked.Remove($name)
+                }
+            }
+        }
+        if ($blocked.Count -gt 0) {
+            $shown = @($blocked.Keys | Select-Object -First 3 | ForEach-Object { "$_ ($($blocked[$_]))" }) -join '; '
+            $more = if ($blocked.Count -gt 3) { " and $($blocked.Count - 3) more" } else { '' }
+            $warnings.Add("$($blocked.Count) file(s) could not be unpacked on this machine and were not restored: $shown$more. They are fine in the archive; a virus scanner is the usual reason. Restore again once it lets them be.")
+        }
+        if ($damaged.Count -gt 0) {
+            $shown = @($damaged | Select-Object -First 5) -join ', '
+            $more = if ($damaged.Count -gt 5) { " and $($damaged.Count - 5) more" } else { '' }
+            $warnings.Add("$($damaged.Count) file(s) in this archive are damaged and were not restored: $shown$more. If you have another copy of the archive, use that one.")
         }
 
         # What to restore: this machine's sources, plus an auto memory folder
@@ -881,13 +1079,49 @@ function Invoke-ClaudExtRestore {
                                   ('claudext-replaced\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
         # Counted through one shared table: the helpers below run in scopes of
         # their own, where '$n++' on a plain variable would count a copy.
-        $counters = @{ Replaced = 0; FilesRewritten = 0L; LinesRewritten = 0L; StaleLines = 0L }
+        $counters = @{ Files = 0; Replaced = 0; ReplacedNewer = 0; SessionsKept = 0; FilesRewritten = 0L; LinesRewritten = 0L; StaleLines = 0L }
         $staleFiles = [System.Collections.Generic.List[string]]::new()
         $pathComparer = if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
         $written = [System.Collections.Generic.HashSet[string]]::new($pathComparer)
+        # The ones among them that are the archive's file, not one that was
+        # already here and the same.
+        $brought = [System.Collections.Generic.HashSet[string]]::new($pathComparer)
         $madeDirs = [System.Collections.Generic.HashSet[string]]::new($pathComparer)
-        $dirNames = @{}
+        $dirNames = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
         $dirOutcome = @{ known = 0; prefix = 0; unchanged = 0; 'too-long' = 0 }
+        # When each restored session was last used, by its folder and name, and
+        # the cleanup period that held here until now, for the cleanup check.
+        $sessionTimes = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $settingsPath = Join-Path $claudeTarget 'settings.json'
+        $periodBefore = Get-ClaudExtRetention -Text (Read-ClaudExtSettingsText -Path $settingsPath)
+        $memoryPlace = ''
+
+        # What a project folder is called here, worked out once for each.
+        $dirNameOf = {
+            param([string]$Name)
+            if ($map.Count -eq 0) { return $Name }
+            if (-not $dirNames.ContainsKey($Name)) {
+                $known = if ($knownDirs.ContainsKey($Name)) { $knownDirs[$Name] } else { '' }
+                $resolution = Resolve-ProjectDirName -Name $Name -KnownPath $known -Mapping $map
+                $dirNames[$Name] = $resolution.Name
+                $dirOutcome[$resolution.How]++
+                if ($resolution.How -eq 'too-long') {
+                    $warnings.Add("Project folder kept under its old name (Claude Code shortens long names with a hash that cannot be recomputed): $Name")
+                }
+            }
+            return $dirNames[$Name]
+        }
+
+        # What a source takes at backup is all it brings back.
+        $isIncluded = {
+            param($Source, [string]$Name)
+            $patterns = @($Source.Include | Where-Object { $_ })
+            return $patterns.Count -eq 0 -or @($patterns | Where-Object { $Name -like $_ }).Count -gt 0
+        }
+
+        # Zip dates come in steps of two seconds, so a difference has to be
+        # larger than that to mean anything.
+        $isNewer = { param($Live, $Staged) ([System.IO.File]::GetLastWriteTimeUtc($Live) - [System.IO.File]::GetLastWriteTimeUtc($Staged)).TotalSeconds -gt 2 }
 
         # Moves whatever sits at a path into the replaced folder, keeping its
         # place.
@@ -900,19 +1134,39 @@ function Invoke-ClaudExtRestore {
             [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $candidate))
             Move-Item -LiteralPath $Path -Destination $candidate -Force
             $counters.Replaced++
+            return $candidate
         }
 
         $ensureDir = {
             param($Dir)
             if ($madeDirs.Contains($Dir)) { return }
-            if (Test-Path -LiteralPath $Dir -PathType Leaf) { & $setAside $Dir }
+            if (Test-Path -LiteralPath $Dir -PathType Leaf) { $null = & $setAside $Dir }
             [void][System.IO.Directory]::CreateDirectory($Dir)
             [void]$madeDirs.Add($Dir)
+        }
+
+        # Gives a finished file its name. A scanner that looks at every new
+        # file holds it for a moment, and a held file cannot be renamed; when
+        # it will not let go, the file is copied, and the first one cleared
+        # away at the end.
+        $temporary = [System.Collections.Generic.List[string]]::new()
+        $settle = {
+            param($From, $To)
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                try { [System.IO.File]::Move($From, $To); return }
+                catch { if (-not [System.IO.File]::Exists($From) -or (Test-Path -LiteralPath $To)) { throw }; Start-Sleep -Milliseconds (30 * $attempt * $attempt) }
+            }
+            $temporary.Add($From)
+            [System.IO.File]::Copy($From, $To, $false)
+            [System.IO.File]::SetLastWriteTimeUtc($To, [System.IO.File]::GetLastWriteTimeUtc($From))
         }
 
         # Writes one file into place. A file already there with different
         # content, or one this same restore wrote a moment ago under a
         # colliding name, is set aside first; an identical one is left as it is.
+        # It is written beside its place first and moved there whole, so a run
+        # cut short leaves no half file under a session's own name. The unpacked
+        # copy is gone afterwards, so the two never both take room.
         # How a file is written: 'copy' byte for byte, 'text' and 'json'
         # through the remapper (JSON sees paths only in their escaped form),
         # 'utf16' for a script Windows PowerShell saved as UTF-16.
@@ -920,36 +1174,54 @@ function Invoke-ClaudExtRestore {
             param($From, $To, $Mode)
             & $ensureDir (Split-Path -Parent $To)
             $exists = Test-Path -LiteralPath $To
-            $target = if ($exists) { "$To.claudext-new" } else { $To }
+            $counters.Files++
+            $target = Join-Path (Split-Path -Parent $To) ".claudext-$PID-$($counters.Files).new"
+            $aside = ''
+            try {
+                if ($Mode -in 'text', 'json') {
+                    $r = $remapper.RemapFile($From, $target, ($Mode -eq 'json'))
+                    if ($r.LinesChanged -gt 0) { $counters.FilesRewritten++; $counters.LinesRewritten += $r.LinesChanged }
+                    if ($r.LinesLeftStale -gt 0) { $counters.StaleLines += $r.LinesLeftStale; $staleFiles.Add($To) }
+                }
+                elseif ($Mode -eq 'utf16') {
+                    $changed = Invoke-ClaudExtUtf16Remap -InputPath $From -OutputPath $target -Remapper $remapper
+                    if ($changed -gt 0) { $counters.FilesRewritten++; $counters.LinesRewritten += $changed }
+                }
+                else { [System.IO.File]::Copy($From, $target, $true) }
+                $when = [System.IO.File]::GetLastWriteTimeUtc($From)
+                [System.IO.File]::SetLastWriteTimeUtc($target, $when)
 
-            if ($Mode -in 'text', 'json') {
-                $r = $remapper.RemapFile($From, $target, ($Mode -eq 'json'))
-                if ($r.LinesChanged -gt 0) { $counters.FilesRewritten++; $counters.LinesRewritten += $r.LinesChanged }
-                if ($r.LinesLeftStale -gt 0) { $counters.StaleLines += $r.LinesLeftStale; $staleFiles.Add($To) }
-            }
-            elseif ($Mode -eq 'utf16') {
-                $changed = Invoke-ClaudExtUtf16Remap -InputPath $From -OutputPath $target -Remapper $remapper
-                if ($changed -gt 0) { $counters.FilesRewritten++; $counters.LinesRewritten += $changed }
-            }
-            else {
-                [System.IO.File]::Copy($From, $target, $true)
-                [System.IO.File]::SetLastWriteTimeUtc($target, [System.IO.File]::GetLastWriteTimeUtc($From))
-            }
-
-            if ($exists) {
-                if (-not $written.Contains($To) -and (Test-Path -LiteralPath $To -PathType Leaf) -and (Test-ClaudExtSameFile $To $target)) {
-                    Remove-Item -LiteralPath $target -Force
+                if ($exists) {
+                    if (-not $written.Contains($To) -and (Test-Path -LiteralPath $To -PathType Leaf) -and (Test-ClaudExtSameFile $To $target)) {
+                        try { [System.IO.File]::Delete($target) } catch { $temporary.Add($target) }
+                    }
+                    else {
+                        $newer = -not $written.Contains($To) -and (& $isNewer $To $From)
+                        $aside = & $setAside $To
+                        & $settle $target $To
+                        if ($newer) { $counters.ReplacedNewer++ }
+                        [void]$brought.Add($To)
+                    }
                 }
                 else {
-                    & $setAside $To
-                    Move-Item -LiteralPath $target -Destination $To -Force
+                    & $settle $target $To
+                    [void]$brought.Add($To)
                 }
             }
+            catch {
+                # What was here comes back to its place, and nothing half done stays.
+                try { if ([System.IO.File]::Exists($target)) { [System.IO.File]::Delete($target) } } catch { $temporary.Add($target) }
+                try { if ($aside -and -not (Test-Path -LiteralPath $To)) { Move-Item -LiteralPath $aside -Destination $To -Force; $counters.Replaced-- } } catch { }
+                throw
+            }
             [void]$written.Add($To)
+            # Only to free the room early: the work folder is cleared anyway.
+            try { [System.IO.File]::Delete($From) } catch { }
         }
 
         $actualCounts = @{}
         $ruleSkipped = @{}
+        $notPlaced = [System.Collections.Generic.List[string]]::new()
         $restored = 0
 
         foreach ($s in $plan) {
@@ -969,7 +1241,7 @@ function Invoke-ClaudExtRestore {
                     $staged = Get-ChildItem -LiteralPath $stagedDir -File |
                               Where-Object { -not $skipFailed.Contains($_.FullName) } | Select-Object -First 1
                     if ($staged) {
-                        if (Test-Path -LiteralPath $destinationRoot -PathType Container) { & $setAside $destinationRoot }
+                        if (Test-Path -LiteralPath $destinationRoot -PathType Container) { $null = & $setAside $destinationRoot }
                         $aside = ''
                         if (Test-Path -LiteralPath $destinationRoot -PathType Leaf) {
                             # Kept as it was before any key is merged into it.
@@ -1004,17 +1276,52 @@ function Invoke-ClaudExtRestore {
                           }
 
                 Write-OperationStep @step -Phase 'restore' -Fraction ($restored / $extractedSafe) -Message "Restoring $($s.Label)"
-                $isTranscripts = $map.Count -gt 0 -and $s.Id -eq 'transcripts'
+                $isTranscripts = $s.Id -eq 'transcripts'
                 # What a backup never takes, a restore never writes, whatever
                 # an archive holds: the catch-all's left-out names (plugins,
                 # sessions, credentials...) and, for an archive's own memory
                 # folder, anything but notes.
                 $only = if ($s.PSObject.Properties['OnlyExtensions']) { @($s.OnlyExtensions) } else { @() }
                 $neverTop = if ($s.CatchAll) { @($s.ExcludeTop) } else { @() }
+                # Records are brought down to the same few fields as when they
+                # were archived: an archive could hold others.
+                if ($s.KeepKeys) {
+                    foreach ($record in Get-ChildItem -LiteralPath $stagedDir -Recurse -File -Force) {
+                        if ($skipChosen.Contains($record.FullName) -or -not (& $isIncluded $s $record.Name)) { continue }
+                        $keep = $false
+                        try { $keep = ConvertTo-ClaudExtPortableRecord -Path $record.FullName -KeepKeys $s.KeepKeys } catch { }
+                        if (-not $keep) { [void]$skipFailed.Add($record.FullName); $notPlaced.Add("$($record.Name) (not a session record)") }
+                    }
+                }
                 $ruleOut = 0
-                $choosing = $s.Id -eq 'transcripts' -and $leftOut.Count -gt 0
+                $choosing = $isTranscripts -and $leftOut.Count -gt 0
+
+                # Sessions that went on here since the backup: newer, and with
+                # more finished lines. Lines are what is compared, because a
+                # path of another length changes every byte count, and a file
+                # with no more of them may be a damaged one someone is
+                # restoring over.
+                $goneOn = [System.Collections.Generic.HashSet[string]]::new($pathComparer)
+                if ($isTranscripts) {
+                    foreach ($dir in Get-ChildItem -LiteralPath $stagedDir -Directory -Force) {
+                        if ($leftOut.Contains($dir.Name)) { continue }
+                        $liveDir = Join-Path $destinationRoot (& $dirNameOf $dir.Name)
+                        if (-not (Test-Path -LiteralPath $liveDir -PathType Container)) { continue }
+                        foreach ($session in Get-ChildItem -LiteralPath $dir.FullName -File -Force -Filter '*.jsonl') {
+                            $live = Join-Path $liveDir $session.Name
+                            if (-not (Test-Path -LiteralPath $live -PathType Leaf) -or -not (& $isNewer $live $session.FullName)) { continue }
+                            try {
+                                if ([ClaudExt.Integrity]::CountLines($live) -gt [ClaudExt.Integrity]::CountLines($session.FullName)) {
+                                    [void]$goneOn.Add("$($dir.Name)/$($session.BaseName)")
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
                 foreach ($file in Get-ChildItem -LiteralPath $stagedDir -Recurse -File -Force) {
                     if ($only.Count -gt 0 -and $only -notcontains $file.Extension.ToLowerInvariant()) { $ruleOut++; continue }
+                    if (-not (& $isIncluded $s $file.Name)) { $ruleOut++; continue }
                     if ($neverTop.Count -gt 0 -or $choosing) {
                         $top = ($file.FullName.Substring($stagedDir.Length).TrimStart('\', '/') -split '[\\/]', 2)[0]
                         if ($neverTop.Count -gt 0 -and @($neverTop | Where-Object { $top -like $_ }).Count -gt 0) { $ruleOut++; continue }
@@ -1023,6 +1330,7 @@ function Invoke-ClaudExtRestore {
                     }
                     if ($skipChosen.Contains($file.FullName)) { $chosenOut[$s.Id] = 1 + [int]$chosenOut[$s.Id]; continue }
                     if ($skipFailed.Contains($file.FullName)) { continue }
+                    $kept = $false
                     if ($isFile) {
                         $destination = $destinationRoot
                     }
@@ -1030,23 +1338,40 @@ function Invoke-ClaudExtRestore {
                         $relative = $file.FullName.Substring($stagedDir.Length).TrimStart('\', '/')
                         if ($isTranscripts) {
                             $segments = $relative -split '[\\/]', 2
-                            if (-not $dirNames.ContainsKey($segments[0])) {
-                                $known = if ($knownDirs.ContainsKey($segments[0])) { $knownDirs[$segments[0]] } else { '' }
-                                $resolution = Resolve-ProjectDirName -Name $segments[0] -KnownPath $known -Mapping $map
-                                $dirNames[$segments[0]] = $resolution.Name
-                                $dirOutcome[$resolution.How]++
-                                if ($resolution.How -eq 'too-long') {
-                                    $warnings.Add("Project folder kept under its old name (Claude Code shortens long names with a hash that cannot be recomputed): $($segments[0])")
-                                }
+                            # '<id>.jsonl' and everything under '<id>/' are one session.
+                            $isSession = $segments.Count -gt 1 -and $segments[1] -match '^[^\\/]+\.jsonl$'
+                            if ($segments.Count -gt 1 -and $goneOn.Count -gt 0) {
+                                $sessionId = ($segments[1] -split '[\\/]', 2)[0]
+                                if ($isSession) { $sessionId = $sessionId.Substring(0, $sessionId.Length - 6) }
+                                $kept = $goneOn.Contains("$($segments[0])/$sessionId")
                             }
-                            $segments[0] = $dirNames[$segments[0]]
+                            $segments[0] = & $dirNameOf $segments[0]
                             $relative = $segments -join [System.IO.Path]::DirectorySeparatorChar
                         }
                         $destination = Join-Path $destinationRoot $relative
+                        if ($s.Id -eq 'desktop-sessions') { $kept = (Test-Path -LiteralPath $destination -PathType Leaf) -and (& $isNewer $destination $file.FullName) }
                     }
 
+                    if ($kept -and (Test-Path -LiteralPath $destination -PathType Leaf)) {
+                        # The one here is later. Accounted for, not missing.
+                        if ($isTranscripts -and $isSession) { $counters.SessionsKept++ }
+                        $count++
+                        $restored++
+                        continue
+                    }
+
+
                     $mode = if (-not $rewrite) { 'copy' } else { Get-ClaudExtRemapMode -Path $file.FullName }
-                    & $place $file.FullName $destination $mode
+                    # One file something else holds costs only itself. A full
+                    # drive costs the rest as well, so it ends the source.
+                    try { & $place $file.FullName $destination $mode }
+                    catch {
+                        if (Test-ClaudExtDiskFull $_) { throw }
+                        $notPlaced.Add("$destination ($(($_.Exception.InnerException ?? $_.Exception).Message))")
+                        continue
+                    }
+                    if ($isTranscripts -and $isSession) { $sessionTimes[$relative.Replace('\', '/')] = $file.LastWriteTimeUtc }
+                    if ($s.Id -eq 'auto-memory') { $memoryPlace = [string]$s.Path }
                     $count++
                     $restored++
                     if ($count % 25 -eq 0) {
@@ -1067,6 +1392,16 @@ function Invoke-ClaudExtRestore {
             finally { $actualCounts[$s.Id] = $count }
         }
         $replacedCount = $counters.Replaced
+        foreach ($file in $temporary) {
+            for ($attempt = 1; $attempt -le 4 -and [System.IO.File]::Exists($file); $attempt++) {
+                try { [System.IO.File]::Delete($file) } catch { Start-Sleep -Milliseconds (100 * $attempt) }
+            }
+        }
+        if ($notPlaced.Count -gt 0) {
+            $shown = @($notPlaced | Select-Object -First 3) -join '; '
+            $more = if ($notPlaced.Count -gt 3) { " and $($notPlaced.Count - 3) more" } else { '' }
+            $warnings.Add("$($notPlaced.Count) file(s) could not be put in place: $shown$more")
+        }
 
         if ($map.Count -gt 0) {
             $moved = $dirOutcome['known'] + $dirOutcome['prefix']
@@ -1100,27 +1435,98 @@ function Invoke-ClaudExtRestore {
                 $notes.Add("The archive records no path for $($pathless.Count) of them ($(@($pathless | Select-Object -First 3) -join ', ')$(if ($pathless.Count -gt 3) { ', ...' })): their folders stay in the archive, but any project records or prompts naming them came back.")
             }
         }
+        if ($counters.SessionsKept -gt 0) {
+            $notes.Add("$($counters.SessionsKept) session(s) went on here after this backup was taken and were kept as they are.")
+        }
+
+        # settings.json as Claude Code will find it. A copy of the one that was
+        # here goes aside before it is changed, unless it already did.
+        $settingsText = Read-ClaudExtSettingsText -Path $settingsPath
+        $keepSettings = {
+            if ($settingsText -and -not $brought.Contains($settingsPath)) {
+                $aside = Join-Path $replacedRoot (Get-RestoreRelativePath -Path $settingsPath -Root $TargetRoot)
+                [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $aside))
+                Copy-Item -LiteralPath $settingsPath -Destination $aside -Force
+                [void]$brought.Add($settingsPath)
+                $counters.Replaced++
+            }
+        }
+
+        # The memory folder was put where someone answered. An address written
+        # with '~' does not follow an answer the way a full one does.
+        if ($memoryPlace) {
+            $named = ''
+            try { $named = [string](ConvertFrom-ClaudExtJson -Text $settingsText)['autoMemoryDirectory'] } catch { }
+            $points = if ($named) { Resolve-ClaudExtFullPath $named } else { '' }
+            if ((Get-ClaudExtPathKey $points) -ne (Get-ClaudExtPathKey $memoryPlace)) {
+                try {
+                    if ($null -eq $settingsText) { throw 'it cannot be read right now' }
+                    & $keepSettings
+                    Set-ClaudExtSetting -Path $settingsPath -Name 'autoMemoryDirectory' -Value $memoryPlace
+                    $settingsText = Read-ClaudExtSettingsText -Path $settingsPath
+                    $notes.Add("autoMemoryDirectory in settings.json now names $memoryPlace, where the memory was put.")
+                }
+                catch { $warnings.Add("The memory is in $memoryPlace, but autoMemoryDirectory in $settingsPath does not say so ($($_.Exception.Message)). Set it, or Claude Code will not find it.") }
+            }
+        }
+
+        # Whether Claude Code would delete sessions at its next start: ones just
+        # put back, and ones that were here all along under a longer period
+        # than the archive's settings now set.
+        $retention = Get-ClaudExtRetention -Text $settingsText
+        if ($null -eq $settingsText) { $warnings.Add("$settingsPath could not be read, so how long Claude Code keeps sessions is not known; $($retention.Days) days is assumed.") }
+        $cutoff = [DateTime]::UtcNow.AddDays(-$retention.Days)
+        $restoredOld = @($sessionTimes.Values | Where-Object { $retention.Days -gt 0 -and $_ -lt $cutoff })
+        $here = Get-ClaudExtLiveSessionTimes -ProjectsRoot (Join-Path $claudeTarget 'projects')
+        foreach ($path in $sessionTimes.Keys) { $here.Remove($path) }
+        $hereOld = @(Get-ClaudExtLosingSessions -Times @($here.Values) -Before $periodBefore -After $retention)
+        $tooOld = @($restoredOld + $hereOld | Sort-Object)
+        $sessionsAtRisk = $tooOld.Count
+        # Shorter than it was here: that costs the sessions already here sooner
+        # or later, or undoes what someone had set.
+        $was = if ($periodBefore.Days -gt 0) { $periodBefore.Days } else { [int]::MaxValue }
+        $shorter = ($here.Count -gt 0 -or $periodBefore.Explicit) -and $retention.Days -gt 0 -and $retention.Days -lt $was
+        $oldest = @(@($sessionTimes.Values) + @($here.Values) | Sort-Object) | Select-Object -First 1
+        $days = if ($oldest) { Get-ClaudExtRetentionFor -OldestUtc $oldest -Before $periodBefore } else { 0 }
+        if ($KeepOldSessions -and $retention.Days -gt 0 -and $retention.Days -lt $days) {
+            try {
+                if ($null -eq $settingsText) { throw 'it cannot be read right now' }
+                & $keepSettings
+                Set-ClaudExtSetting -Path $settingsPath -Name 'cleanupPeriodDays' -Value $days
+                $notes.Add("cleanupPeriodDays is now $days in settings.json, instead of $($retention.Days)$(if ($sessionsAtRisk -gt 0) { ", so Claude Code keeps the $sessionsAtRisk session(s) it would have deleted" }).")
+                $sessionsAtRisk = 0
+                $shorter = $false
+            }
+            catch { $warnings.Add("cleanupPeriodDays could not be set in ${settingsPath}: $($_.Exception.Message)") }
+        }
+        if ($sessionsAtRisk -gt 0) {
+            $which = if ($hereOld.Count -eq 0) { "$sessionsAtRisk restored session(s)" }
+                     else { "$sessionsAtRisk session(s), $($hereOld.Count) of them on this machine before," }
+            $warnings.Add("$which were last used more than $($retention.Days) days ago, and Claude Code deletes such sessions when it starts. Before you start it, add `"cleanupPeriodDays`": $days to $settingsPath, or restore again and keep old sessions.")
+        }
+        elseif ($shorter) {
+            $warnings.Add("The archive's settings keep sessions for $($retention.Days) days; the ones here kept them for $(if ($was -eq [int]::MaxValue) { 'ever' } else { "$was days" }). To keep it that way, add `"cleanupPeriodDays`": $days to $settingsPath.")
+        }
+        $replacedCount = $counters.Replaced
+
         foreach ($n in $notes) { Write-OperationStep @step -Phase 'restore' -Fraction 1 -Message $n }
         if ($replacedCount -gt 0) {
             Write-OperationStep @step -Phase 'restore' -Fraction 1 `
-                -Message "$replacedCount Existing File(s) Kept In $replacedRoot"
+                -Message ("$replacedCount Existing File(s) Kept In $replacedRoot" +
+                          $(if ($counters.ReplacedNewer -gt 0) { ", $($counters.ReplacedNewer) Of Them Newer Than The Archive's" } else { '' }))
         }
         foreach ($w in $warnings) { Write-OperationStep @step -Phase 'restore' -Fraction 1 -Level 'warn' -Message $w }
 
         # What the archive holds for each source it restores. Schema 2 records
         # what was staged. Schema 1 recorded a count taken before the copy,
-        # which a file created meanwhile made wrong, so the extracted tree is
-        # counted instead — it is what the zip holds, entry for entry.
+        # which a file created meanwhile made wrong, so what the zip held,
+        # entry for entry, is used instead.
         Write-OperationStep @step -Phase 'compare' -Message 'Comparing Counts'
-        $schema = [int]$backupManifest['schemaVersion']
         $expected = foreach ($a in @($backupManifest['sources'] | Where-Object { $_ })) {
             $id = [string]$a['id']
             if ($notRestored.ContainsKey($id)) { continue }
             $files = [int]$a['files']
-            if ($schema -lt 2) {
-                $dir = Join-Path $extractedTree $id
-                $files = if (Test-Path -LiteralPath $dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force).Count } else { 0 }
-            }
+            if ($schema -lt 2) { $files = [int]$treeCounts[$id] }
             if ($ruleSkipped.ContainsKey($id)) { $files -= $ruleSkipped[$id] }
             if ($chosenOut.ContainsKey($id)) { $files -= $chosenOut[$id] }
             @{ id = $id; files = $files }
@@ -1156,7 +1562,10 @@ function Invoke-ClaudExtRestore {
         LinesRewritten = $counters.LinesRewritten
         FoldersRenamed = $dirOutcome['known'] + $dirOutcome['prefix']
         ProjectsLeftOut = $leftOut.Count
-        Warnings       = @($warnings)
+        SessionsKept   = $counters.SessionsKept
+        SessionsAtRisk = $sessionsAtRisk
+        Damaged        = $damaged.ToArray()
+        Warnings       = @($room.Warning | Where-Object { $_ }) + @($warnings)
         Notes          = @($notes)
         SourceHost     = [string]$backupManifest['sourceHost']
         CreatedAt      = [string]$backupManifest['createdAt']
@@ -1194,5 +1603,6 @@ function Invoke-GuiRestore {
     Invoke-ClaudExtRestore -Archive $Arguments.Archive -Mapping $mapping `
                            -TargetRoot $Arguments.TargetRoot -ClaudeDir $Arguments.ClaudeDir `
                            -ExcludeProject @($Arguments.ExcludeProject | Where-Object { $_ }) `
+                           -KeepOldSessions:([bool]$Arguments.KeepOldSessions) `
                            -Progress $Progress
 }

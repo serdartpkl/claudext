@@ -128,7 +128,7 @@ function Invoke-ApiSources {
         $manifest = Get-ClaudExtManifest -ClaudeDir ([string]$Parameters['ClaudeDir']) -Backup
         $rows = foreach ($s in $manifest.Sources) {
             if ($s.Type -in @('skip', 'report')) { continue }
-            $stat = Get-SourceStat -Path $s.Path -Exclude $s.Exclude -ExcludeTop $s.ExcludeTop
+            $stat = Get-SourceStat -Path $s.Path -Exclude $s.Exclude -ExcludeTop $s.ExcludeTop -Include $s.Include
             [pscustomobject]@{
                 Id        = $s.Id
                 Label     = $s.Label
@@ -258,10 +258,47 @@ function Invoke-ApiArchive {
     catch { return New-ApiError -Message $_.Exception.Message -StatusCode 500 }
 }
 
+function Get-ArchiveRetention {
+    <#
+    .SYNOPSIS
+        The cleanup period that will hold after a restore: from the archive's
+        settings.json, which replaces the one here, or else from the one here.
+    .DESCRIPTION
+        Never fails. This only counts sessions at risk; a settings.json that
+        cannot be read must not stand between a person and their backup.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [AllowEmptyString()][string]$ClaudeDir
+    )
+
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        try {
+            $entry = $zip.GetEntry('claude/settings/settings.json')
+            # A damaged one is not restored, so the one here will hold.
+            if ($entry -and [ClaudExt.Integrity]::EntryIsIntact($entry)) {
+                $reader = [System.IO.StreamReader]::new($entry.Open())
+                try { return Get-ClaudExtRetention -Text $reader.ReadToEnd() } finally { $reader.Dispose() }
+            }
+        }
+        finally { $zip.Dispose() }
+        $here = Join-Path (Get-ClaudeLocation -ConfigDir $ClaudeDir).ConfigDir 'settings.json'
+        return Get-ClaudExtRetention -Text (Read-ClaudExtSettingsText -Path $here)
+    }
+    catch { }
+    return Get-ClaudExtRetention -Text ''
+}
+
 function Invoke-ApiMapping {
     <#
     .SYNOPSIS
-        Builds the old-to-new path table for an archive against this machine.
+        Builds the old-to-new path table for an archive against this machine,
+        and lists its projects.
+    .DESCRIPTION
+        Retention is how long Claude Code will keep a session after the
+        restore; each project counts its sessions already older than that.
     #>
     [CmdletBinding()]
     param([hashtable]$Parameters = @{})
@@ -272,9 +309,26 @@ function Invoke-ApiMapping {
     # The same table the restore checks its answers against, and the projects
     # a person can leave out.
     try {
-        $projects = @(Get-ArchiveProjectList -ArchivePath $archive.Data.Path -BackupManifest $archive.Data.Manifest)
+        $retention = Get-ArchiveRetention -ArchivePath $archive.Data.Path -ClaudeDir ([string]$Parameters['ClaudeDir'])
+        $projects = @(Get-ArchiveProjectList -ArchivePath $archive.Data.Path -BackupManifest $archive.Data.Manifest -OlderThanDays $retention.Days)
         $data = Get-RestoreDecisionRows -BackupManifest $archive.Data.Manifest -ArchiveDirs @($projects | ForEach-Object Dir)
         $data | Add-Member -NotePropertyName Projects -NotePropertyValue $projects
+        $data | Add-Member -NotePropertyName Retention -NotePropertyValue $retention
+        # Sessions on this machine that the archive's shorter period would cost
+        # today, and the longer period it would replace: 0 when it does not.
+        $losing = 0
+        $shortens = 0
+        try {
+            $dir = (Get-ClaudeLocation -ConfigDir ([string]$Parameters['ClaudeDir'])).ConfigDir
+            $before = Get-ClaudExtRetention -Text (Read-ClaudExtSettingsText -Path (Join-Path $dir 'settings.json'))
+            $times = @((Get-ClaudExtLiveSessionTimes -ProjectsRoot (Join-Path $dir 'projects')).Values)
+            $losing = @(Get-ClaudExtLosingSessions -Times $times -Before $before -After $retention).Count
+            $was = if ($before.Days -gt 0) { $before.Days } else { 36500 }
+            if (($times.Count -gt 0 -or $before.Explicit) -and $retention.Days -gt 0 -and $retention.Days -lt $was) { $shortens = $was }
+        }
+        catch { }
+        $data | Add-Member -NotePropertyName LosingHere -NotePropertyValue $losing
+        $data | Add-Member -NotePropertyName ShortensFrom -NotePropertyValue $shortens
         return New-ApiOk -Data $data
     }
     catch { return New-ApiError -Message $_.Exception.Message -StatusCode 500 }
@@ -455,6 +509,7 @@ function Invoke-ApiRestore {
         TargetRoot     = $targetRoot
         ClaudeDir      = $claudeDir
         ExcludeProject = $leftOut
+        KeepOldSessions = [bool]$Parameters['KeepOldSessions']
     } -Body {
         param($Progress, $Arguments)
         Invoke-GuiRestore -Progress $Progress -Arguments $Arguments

@@ -602,39 +602,6 @@ function New-PathRemapper {
     return [ClaudExt.PathRemapper]::new($froms, $tos)
 }
 
-function ConvertTo-RemappedText {
-    <#
-    .SYNOPSIS
-        Rewrites every mapped path inside a block of text.
-    .DESCRIPTION
-        Paths appear in three forms across Claude's files:
-          raw            C:\Users\old\Desktop
-          JSON-escaped   C:\\Users\\old\\Desktop     (inside .jsonl records)
-          forward-slash  C:/Users/old/Desktop        (some claude.json values)
-        All three are rewritten, in a single pass, longest mapping first, and
-        only where the old path ends on a boundary — 'C:\Users\ada' does not
-        rewrite 'C:\Users\adam'. Windows paths match regardless of case.
-
-        Other spellings are left alone on purpose: Git Bash ('/c/Users/old'),
-        WSL ('/mnt/c/...') and URL-encoded links appear only in terminal output
-        and command text, which are history rather than paths anything reads
-        back.
-    #>
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
-        [System.Collections.IDictionary]$Mapping,
-        $Remapper
-    )
-
-    if (-not $Remapper) {
-        if (-not $Mapping -or $Mapping.Count -eq 0) { return $Text }
-        $Remapper = New-PathRemapper -Mapping $Mapping
-    }
-    return $Remapper.RemapString($Text)
-}
-
 function New-PathMapping {
     <#
     .SYNOPSIS
@@ -676,44 +643,6 @@ function New-PathMapping {
     @($entries) + @([pscustomobject]@{
         From = $SourceHome; To = $TargetHome; Resolved = $true
     })
-}
-
-function Invoke-FileRemap {
-    <#
-    .SYNOPSIS
-        Rewrites a file, applying the path mapping, and returns how many lines
-        changed.
-    .DESCRIPTION
-        Streams the file, so a transcript of any size is never held whole in
-        memory. Line endings, untouched lines and lines that are not UTF-8 come
-        through byte for byte, and the output keeps the input's modification
-        time. Pass -Remapper to reuse one matcher across many files.
-    #>
-    [CmdletBinding()]
-    [OutputType([long])]
-    param(
-        [Parameter(Mandatory)][string]$InputPath,
-        [Parameter(Mandatory)][string]$OutputPath,
-        [System.Collections.IDictionary]$Mapping,
-        $Remapper
-    )
-
-    if (-not $Remapper) { $Remapper = New-PathRemapper -Mapping $(if ($Mapping) { $Mapping } else { @{} }) }
-
-    $InputPath = Resolve-ClaudExtFullPath $InputPath
-    $OutputPath = Resolve-ClaudExtFullPath $OutputPath
-    $outDir = Split-Path -Parent $OutputPath
-    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
-        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-    }
-
-    # The same choice a restore makes, so what this rewrites is what a
-    # restore would write.
-    switch (Get-ClaudExtRemapMode -Path $InputPath) {
-        'utf16' { return Invoke-ClaudExtUtf16Remap -InputPath $InputPath -OutputPath $OutputPath -Remapper $Remapper }
-        'json'  { return $Remapper.RemapFile($InputPath, $OutputPath, $true).LinesChanged }
-        default { return $Remapper.RemapFile($InputPath, $OutputPath, $false).LinesChanged }
-    }
 }
 
 function ConvertTo-RemappedJsonValue {

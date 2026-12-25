@@ -145,15 +145,21 @@ function Get-ArchiveProjectList {
         Read from the zip's directory alone, so it is quick even for an archive
         of gigabytes: nothing is extracted. A folder whose path the archive
         does not record is listed by its name, with Path empty.
+
+        OldSessions counts the sessions last changed more than -OlderThanDays
+        ago, the ones Claude Code would delete when it next starts.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ArchivePath,
-        [Parameter(Mandatory)]$BackupManifest
+        [Parameter(Mandatory)]$BackupManifest,
+        # 0: nothing is too old.
+        [int]$OlderThanDays = 0
     )
 
     $prefix = 'claude/transcripts/'
     $stats = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+    $cutoff = if ($OlderThanDays -gt 0) { [DateTimeOffset]::Now.AddDays(-$OlderThanDays) } else { [DateTimeOffset]::MinValue }
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-ClaudExtFullPath $ArchivePath))
@@ -170,7 +176,7 @@ function Get-ArchiveProjectList {
 
             $s = $null
             if (-not $stats.TryGetValue($dir, [ref]$s)) {
-                $s = @{ Files = 0; Bytes = 0L; Sessions = 0; LastSession = $null; LastAny = $null }
+                $s = @{ Files = 0; Bytes = 0L; Sessions = 0; Old = 0; LastSession = $null; LastAny = $null }
                 $stats[$dir] = $s
             }
             $s.Files++
@@ -182,6 +188,7 @@ function Get-ArchiveProjectList {
             $inner = $rest.Substring($slash + 1)
             if (-not $inner.Contains('/') -and $inner.EndsWith('.jsonl', [System.StringComparison]::OrdinalIgnoreCase)) {
                 $s.Sessions++
+                if ($when -lt $cutoff) { $s.Old++ }
                 if ($null -eq $s.LastSession -or $when -gt $s.LastSession) { $s.LastSession = $when }
             }
         }
@@ -196,6 +203,7 @@ function Get-ArchiveProjectList {
             Dir      = $dir
             Path     = $(if ($known.ContainsKey($dir)) { [string]$known[$dir] } else { '' })
             Sessions = $s.Sessions
+            OldSessions = $s.Old
             Files    = $s.Files
             Bytes    = $s.Bytes
             LastUsed = $(if ($last) { $last.UtcDateTime.ToString('o') } else { '' })
@@ -204,6 +212,32 @@ function Get-ArchiveProjectList {
     # Named projects in path order, then the folders no path names.
     return @($list | Sort-Object @{ Expression = { [bool]$_.Path }; Descending = $true },
                                  @{ Expression = { $(if ($_.Path) { $_.Path } else { $_.Dir }).ToLowerInvariant() } })
+}
+
+function Get-ArchiveProjectBytes {
+    <#
+    .SYNOPSIS
+        The unpacked size of the named project folders in an archive.
+    #>
+    [CmdletBinding()]
+    [OutputType([long])]
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [AllowNull()][string[]]$Dir
+    )
+
+    $wanted = @($Dir | Where-Object { $_ })
+    if ($wanted.Count -eq 0) { return 0L }
+    $total = 0L
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        foreach ($e in $zip.Entries) {
+            $part = $e.FullName.Split('/', 4)
+            if ($part.Count -eq 4 -and $part[1] -ceq 'transcripts' -and $wanted -ccontains $part[2]) { $total += $e.Length }
+        }
+    }
+    finally { $zip.Dispose() }
+    return $total
 }
 
 function Remove-ClaudExtProjectHistory {
@@ -303,7 +337,7 @@ function Remove-ClaudExtProjectRecords {
 
     if ($changed) {
         $when = [System.IO.File]::GetLastWriteTimeUtc($Path)
-        [System.IO.File]::WriteAllText($Path, ($json | ConvertTo-Json -Depth 100), [System.Text.UTF8Encoding]::new($false))
+        Write-ClaudExtJson -Path $Path -Value $json
         [System.IO.File]::SetLastWriteTimeUtc($Path, $when)
     }
     return $dropped

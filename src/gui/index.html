@@ -462,7 +462,7 @@ footer {
 
     <div class="step locked" data-n="4" id="rStep4">
       <h2>Where Do The Projects Go?</h2>
-      <p class="sub">Untick a project to leave it out. Paths under the old home are rewritten for you; the rest need a decision.</p>
+      <p class="sub">Untick a project to leave it out. Paths under the old home are rewritten for you; the rest need a decision, also when only a drive letter changed.</p>
       <div class="panel"><div id="rMapping" class="note">Inspect An Archive First.</div></div>
     </div>
 
@@ -486,6 +486,10 @@ footer {
           <button id="rTargetBrowse">Browse</button>
         </div>
         <div id="rTargetBrowser" class="browser hide"></div>
+        <label class="choice hide" id="rKeepRow">
+          <input type="checkbox" id="rKeep">
+          <span><b>Keep Old Sessions</b> — <span id="rKeepText"></span></span>
+        </label>
       </div>
       <div id="rProgress" class="panel hide" style="margin-top: 14px;">
         <div class="progress-head"><span id="rStep">Progress</span><span id="rPercent"></span></div>
@@ -533,6 +537,12 @@ let mapping = {}, skipped = [], unresolved = [], inspected = false;
 // leftOut: the folders unticked, by name. rowOwner: the project each mapping
 // row belongs to, so a left-out project's rows ask for nothing.
 let projects = [], rowOwner = {};
+// How many days Claude Code keeps a session after this restore; 0 is for ever.
+let retentionDays = 0;
+// Sessions already on this machine that the archive's settings would cost.
+let losingHere = 0;
+// The longer period those settings would replace here; 0 when they do not.
+let shortensFrom = 0;
 const leftOut = new Set();
 // inspectRound drops an inspection the path changed under; inspectedPath is
 // the archive that was actually read, which is the one a restore must use.
@@ -687,7 +697,7 @@ function setBusy(kind) {
     const keep = row.querySelector('.skip');
     if (keep) keep.disabled = !!kind;
   });
-  document.querySelectorAll('#rProjects input, #rProjects button').forEach(c => { c.disabled = !!kind; });
+  document.querySelectorAll('#rProjects input, #rProjects button, #rKeep, #rKeepPaths').forEach(c => { c.disabled = !!kind; });
   refreshBackupStage();
   refreshRunState();
 }
@@ -979,6 +989,7 @@ async function locateClaude(side, dir) {
   } else {
     if (!inspected && !busy) setStage('restore', data.Claude.IsFile ? 0 : 1);
     refreshRunState();
+    if (inspected && !busy) refreshRetention();
   }
 }
 
@@ -1171,6 +1182,10 @@ function showBackupResult(job, attached) {
       ? '<div class="note warn" style="margin-top:8px">' + skippedFiles + ' Item' + (skippedFiles === 1 ? '' : 's') +
         ' Could Not Be Copied — Changed, Locked Or Unreadable While The Backup Ran. The Log Above Names Them.</div>'
       : '') +
+    ((r.Withheld || []).length
+      ? '<div class="note" style="margin-top:8px">' + r.Withheld.length + ' Item' + (r.Withheld.length === 1 ? '' : 's') +
+        ' That Look Like Secrets Were Left Out. INVENTORY.md In The Archive Lists Them.</div>'
+      : '') +
     warnNote(warnings);
   // The copy was just created or repaired, so the destination note is stale.
   checkTool();
@@ -1244,9 +1259,14 @@ function showRestoreResult(job, attached) {
       '<div>Files Rewritten<b>' + Number(r.FilesRewritten || 0).toLocaleString() + '</b></div>' +
       '<div>Project Folders Renamed<b>' + Number(r.FoldersRenamed || 0).toLocaleString() + '</b></div>' +
       (r.ProjectsLeftOut ? '<div>Projects Left Out<b>' + Number(r.ProjectsLeftOut).toLocaleString() + '</b></div>' : '') +
+      (r.SessionsKept ? '<div>Newer Sessions Kept<b>' + Number(r.SessionsKept).toLocaleString() + '</b></div>' : '') +
       '<div>Existing Files Kept Aside<b>' + Number(r.ReplacedCount || 0).toLocaleString() + '</b></div></div>' +
     (r.ReplacedCount ? note('Files That Were Already Here And Differed Are Kept In <span class="detail">' + esc(r.ReplacedDir) + '</span>') : '') +
     warnNote(warnings) +
+    (r.SessionsAtRisk
+      ? '<div class="note warn" style="margin-top:8px">Before You Start Claude Code: It Would Delete ' + Number(r.SessionsAtRisk).toLocaleString() +
+        ' Of The Restored Sessions, Unused For Longer Than It Keeps Them. Tick Keep Old Sessions And Restore Again, Or Raise cleanupPeriodDays In settings.json Yourself.</div>'
+      : '') +
     (r.InventoryPath
       ? note('Installed Programs And Plugins: <span class="detail">' + esc(r.InventoryPath) + '</span>')
       : note('Installed Programs And Plugins Are Listed In INVENTORY.md Inside The Archive.'));
@@ -1264,7 +1284,9 @@ function showRestoreResult(job, attached) {
   stage(4);
   $('rResult').innerHTML =
     '<div class="headline bad">Restore Incomplete!</div><div class="reason">' +
-    (r.Mismatches || []).map(m => esc(m.Id) + ': Expected ' + esc(m.Expected) + ', Restored ' + esc(m.Actual)).join('<br>') + '</div>' +
+    (r.Mismatches || []).map(m => esc(m.Id) + ': Expected ' + esc(m.Expected) + ', Restored ' + esc(m.Actual)).join('<br>') +
+    ((r.Damaged || []).length ? '<br>' + esc(r.Damaged.length) + ' File' + (r.Damaged.length === 1 ? ' Is' : 's Are') +
+      ' Damaged Inside The Archive Itself. Try Another Copy Of It.' : '') + '</div>' +
     details;
 }
 
@@ -1305,6 +1327,7 @@ document.querySelectorAll('input[name="rTarget"]').forEach(radio => {
     $('rTargetRow').style.display = toFolder ? 'flex' : 'none';
     if (!toFolder) closeBrowser($('rTargetBrowser'));
     dropRestoreResult();
+    if (inspected) refreshKeepRow();
     refreshRunState();
   };
 });
@@ -1425,6 +1448,8 @@ function resetInspection() {
   inspectedPath = '';
   mapping = {}; skipped = []; unresolved = [];
   projects = []; rowOwner = {}; leftOut.clear();
+  retentionDays = 0; losingHere = 0; shortensFrom = 0;
+  $('rKeepRow').classList.add('hide');
   $('rInfo').textContent = 'Inspect An Archive First.';
   $('rMapping').textContent = 'Inspect An Archive First.';
   ['rStep3', 'rStep4', 'rStep5'].forEach(id => $(id).classList.add('locked'));
@@ -1470,7 +1495,7 @@ $('rInspect').onclick = async () => {
 
 async function loadMapping(path, round) {
   const data = await api('/api/mapping', {
-    method: 'POST', body: JSON.stringify({ path: path })
+    method: 'POST', body: JSON.stringify({ path: path, claudeDir: claude.r ? claude.r.ConfigDir : '' })
   });
   if (round !== inspectRound) return;
   mapping = {}; skipped = []; unresolved = []; rowOwner = {};
@@ -1479,6 +1504,12 @@ async function loadMapping(path, round) {
   // The folders Claude Code lists as projects, which is what can be left out.
   // The manifest's path count also holds paths that only have a record.
   if (projects.length && $('rProjectCount')) $('rProjectCount').textContent = projects.length.toLocaleString();
+  // Kept unless someone set a period of their own: that was a choice.
+  const retention = data.Retention || {};
+  retentionDays = retention.Days || 0;
+  losingHere = data.LosingHere || 0;
+  shortensFrom = data.ShortensFrom || 0;
+  $('rKeep').checked = !retention.Explicit;
   inspected = true;
   inspectedPath = path;
   const box = $('rMapping');
@@ -1504,7 +1535,8 @@ async function loadMapping(path, round) {
   intro.style.marginBottom = '12px';
   intro.innerHTML = (data.RemapNeeded
       ? 'Home Moved From <code>' + esc(data.SourceHome) + '</code> To <code>' + esc(data.TargetHome) + '</code>.'
-      : 'The Home Directory Is Unchanged.') + '<span id="rDecisions"></span>';
+      : 'The Home Directory Is Unchanged, But Some Folders Are Outside It.') + '<span id="rDecisions"></span>' +
+    ' <button class="ghost hide" id="rKeepPaths">Keep All Old Paths</button>';
   box.appendChild(intro);
   // Which projects come first: leaving one out takes its own paths off the
   // list below.
@@ -1530,8 +1562,11 @@ async function loadMapping(path, round) {
       return;
     } else {
       unresolved.push(row.From);
+      const stillThere = row.Kind !== 'auto-memory' && row.Suggested === row.From;
+      d.dataset.kind = row.Kind;
       d.innerHTML = (row.Kind === 'auto-memory'
-          ? '<div class="kind">Auto Memory Folder — Where The Archive Says It Was</div>' : '') +
+          ? '<div class="kind">Auto Memory Folder — Where The Archive Says It Was</div>'
+          : stillThere ? '<div class="kind">Also On This Machine — Change It If The Project Moved</div>' : '') +
         '<code>' + esc(row.From) + '</code>' +
         '<div class="row" style="margin-top:8px">' +
           '<input type="text" placeholder="Where Does This Live Now?">' +
@@ -1589,8 +1624,16 @@ async function loadMapping(path, round) {
     box.appendChild(d);
   });
   if (auto.querySelector('.map')) box.appendChild(auto);
+  // One press for many folders that did not move. Not for the memory folder:
+  // that one is a place files are written to.
+  $('rKeepPaths').onclick = () => undecidedProjects().forEach(d => d.querySelector('.skip').onclick());
 
   applyProjectChoice();
+}
+
+function undecidedProjects() {
+  return [...document.querySelectorAll('#rMapping .map.pending')]
+    .filter(d => d.dataset.kind === 'project' && !d.classList.contains('hide'));
 }
 
 // The archive's projects, each ticked to begin with. Collapsed: the list can
@@ -1680,8 +1723,45 @@ function applyProjectChoice() {
     const n = unresolved.filter(p => !isLeftOut(p)).length;
     decisions.textContent = n ? ' ' + n + ' Path' + (n === 1 ? '' : 's') + ' Need' + (n === 1 ? 's' : '') + ' A Decision.' : '';
   }
+  refreshKeepRow();
   refreshRunState();
 }
+
+// Shown only when a session that is coming back is older than Claude Code
+// keeps one: its next start would delete it again.
+function refreshKeepRow() {
+  const coming = projects.filter(p => !leftOut.has(p.Dir));
+  const old = coming.reduce((n, p) => n + (p.OldSessions || 0), 0);
+  const all = coming.reduce((n, p) => n + (p.Sessions || 0), 0);
+  const live = restoringLive(), here = live ? losingHere : 0, shorter = live ? shortensFrom : 0;
+  $('rKeepRow').classList.toggle('hide', old + here + shorter === 0);
+  const say = [];
+  if (old) say.push(old.toLocaleString() + ' of ' + all.toLocaleString() + ' sessions were last used more than ' + retentionDays +
+    ' days ago, and Claude Code deletes such sessions when it starts.');
+  if (shorter) say.push('This machine keeps sessions for ' + shorter.toLocaleString() + ' days, the archived settings for ' + retentionDays + '.' +
+    (here ? ' That would cost ' + here.toLocaleString() + ' already here at the next start.' : ''));
+  say.push('This raises cleanupPeriodDays in settings.json so they stay.');
+  $('rKeepText').textContent = say.join(' ');
+}// Another Claude folder has other settings and other sessions. Only what
+// depends on them is asked again: every answer given stays.
+async function refreshRetention() {
+  const round = inspectRound, dir = claude.r && claude.r.ConfigDir;
+  try {
+    const data = await api('/api/mapping', { method: 'POST', body: JSON.stringify({ path: inspectedPath, claudeDir: dir || '' }) });
+    if (round !== inspectRound || !claude.r || claude.r.ConfigDir !== dir) return;
+    retentionDays = (data.Retention || {}).Days || 0;
+    losingHere = data.LosingHere || 0;
+    shortensFrom = data.ShortensFrom || 0;
+    const old = {};
+    (data.Projects || []).forEach(p => { old[p.Dir] = p.OldSessions; });
+    projects.forEach(p => { p.OldSessions = old[p.Dir] || 0; });
+    refreshKeepRow();
+  } catch { /* the restore checks again and says so in its result */ }
+}
+function restoringLive() {
+  return document.querySelector('input[name="rTarget"]:checked').value === 'live';
+}
+$('rKeep').onchange = dropRestoreResult;
 
 // A restore into this machine while Claude runs loses the project records:
 // Claude writes ~/.claude.json back from memory when it exits.
@@ -1702,6 +1782,7 @@ function refreshRunState() {
 
 function refreshRunStateOf() {
   refreshLiveWarning();
+  if ($('rKeepPaths')) $('rKeepPaths').classList.toggle('hide', undecidedProjects().length < 2);
   if (stopped) { $('rRun').disabled = true; $('rRun').textContent = 'ClaudExt Has Stopped'; return; }
   if (busy) {
     $('rRun').disabled = true;
@@ -1756,6 +1837,7 @@ async function runRestore(force) {
         skipped: skipped.filter(p => !isLeftOut(p)), target: restoreTarget(),
         claudeDir: claude.r ? claude.r.ConfigDir : '',
         excludeProjects: [...leftOut],
+        keepOldSessions: $('rKeep').checked && !$('rKeepRow').classList.contains('hide'),
         force: !!force
       })
     });

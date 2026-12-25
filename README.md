@@ -39,16 +39,21 @@ nothing you already have on that machine lost.
   servers — and whatever a later Claude Code adds to its folder.
 - **Moves with you.** Paths are remapped when the username, the drive or a
   project's location changed. Paths under the old home move automatically;
-  anything else is shown to you to decide.
+  a project anywhere else is shown to you to decide, also when only a drive
+  letter is different.
 - **Only what you want back.** Every project in the archive is listed on
   restore; untick one and its sessions, memory and records stay in the
   archive.
-- **Nothing is lost.** A file the restore would replace is moved aside first,
-  and JSON settings are merged key by key, never overwritten.
+- **Nothing is lost.** A file the restore would replace is moved aside first.
+  `~/.claude.json` and the desktop app's config are merged, never overwritten,
+  and a session that went on after the backup keeps its later version.
 - **No secrets in the archive.** Credentials, `.env` files, SSH keys and your
   account details are never collected.
-- **Verified.** The archive is checked entry by entry, and a restore that put
-  back 6,797 of 6,798 files is reported as incomplete, never as success.
+- **Verified.** Every file is given a checksum as it is read, and a backup
+  counts as done only once the whole archive has been read back and matches.
+  Each file is checked again as it is restored: a damaged one is named and left
+  out, and a restore that put back 6,797 of 6,798 files is reported as
+  incomplete, never as success.
 - **Nothing to install.** Plain PowerShell 7 — no Node, no Python, no modules.
   A copy of ClaudExt travels beside every backup, so the restore works on a
   freshly installed machine.
@@ -90,12 +95,15 @@ be restored on a machine that has nothing yet.
    was last used, all ticked. Untick the ones you do not want back: their
    sessions, memory, project records and prompt history stay in the archive,
    and nothing is asked about where they live.
-4. If your home folder changed, ClaudExt shows how every path will move.
-   Paths under the old home are translated for you; for a project that lived
-   elsewhere (another drive, a network share) type its new location or keep
-   the old one.
+4. Paths under the old home are translated for you when it changed. For a
+   project that lived elsewhere (another drive, a network share) type its new
+   location or keep the old one; one whose folder is on this machine too is
+   filled in already.
 5. Choose **This Machine**, or **A Folder** to try the restore somewhere safe
    first — a folder stands in for your home, and nothing outside it is touched.
+   If the page shows **Keep Old Sessions**, tick it unless you want those gone:
+   Claude Code deletes sessions unused for 30 days when it starts
+   ([more](#old-sessions)).
 6. **Restore Backup.** Then start Claude Code, run `/login`, and your projects,
    sessions and memory are where you left them.
 
@@ -127,6 +135,7 @@ Useful options:
 | `import.ps1 -DryRun` | Inspect the archive, list its projects and show the path mapping, write nothing |
 | `import.ps1 -ExcludeProject C:\Users\ada\old-app,C:\Users\ada\tmp` | Leave projects out, each by its path or by its folder name as `-DryRun` lists it; separate several with commas |
 | `import.ps1 -TargetRoot E:\restore-test` | Restore into a folder that stands in for your home |
+| `import.ps1 -KeepOldSessions` | Raise `cleanupPeriodDays` so Claude Code does not delete restored sessions that have not been used for a while |
 | `import.ps1 -Yes` | Unattended: accept the automatic mapping, keep other paths as they were |
 | `extract.ps1 -ClaudeDir F:\Users\ada\.claude` | Back up a Claude folder from an old disk |
 | `import.ps1 -ClaudeDir D:\claude-config` | Restore into a Claude folder that is not the default one |
@@ -144,6 +153,7 @@ Useful options:
 | Everything else | the rest of `~/.claude` | `CLAUDE.md`, `agents/`, `commands/`, `rules/`, `output-styles/`, `themes/`, `workflows/`, `plans/`, `keybindings.json`, the paste cache, `/usage` totals — and anything a later Claude Code adds |
 | Project records | `~/.claude.json` | Trust decisions, allowed tools, per-project and user MCP servers, the `/config` choices stored there. Only these keys are archived, and they are merged into the new file key by key |
 | Desktop app config | `%APPDATA%\Claude` | MCP servers and preferences, merged the same way |
+| Desktop session list | `%APPDATA%\Claude\claude-code-sessions` | What the app's sidebar shows for each session: title, folder, archived or not. The conversations themselves are the sessions above |
 | Custom memory folder | wherever `autoMemoryDirectory` points | When your `settings.json` moves auto memory out of the Claude folder |
 
 Folders linked in with a junction or a symbolic link are backed up like
@@ -156,7 +166,7 @@ ordinary folders.
 - **Files that hold a secret by their nature**, anywhere: `.env`, `.env.*`,
   `.ssh/`, SSH keys, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `.netrc`, `.npmrc`,
   `.pypirc`. A skill that reads a key from a `.env` beside it needs that file
-  put back by hand.
+  put back by hand; `INVENTORY.md` lists every file left out this way.
 - **Your account** from `~/.claude.json` — the signed-in account, the user id,
   an API key. Only the portable keys go into the archive.
 - **Plugins** (`~/.claude/plugins`) — over a gigabyte that Claude Code
@@ -165,6 +175,10 @@ ordinary folders.
 - **Caches and live state** — sessions in flight, shell snapshots, file-history
   checkpoints, logs, telemetry, image cache, Claude Code's own backups of
   `~/.claude.json`, and the claude-mem plugin's internal sessions.
+- **Most of what the desktop app notes about a session** — your e-mail address,
+  remote control links, connector set-ups, screen control permissions. Only the
+  fields its list needs are kept. The records do sit in folders named after
+  your account's and organization's id, which is how the app finds them.
 
 **What does travel:** values you put in an MCP server's `env` or in
 `settings.json`'s `env` are part of your configuration, so they are in the
@@ -188,8 +202,9 @@ The details that make this safe:
   worktree or a subfolder are filed under the repository's folder. So the
   backup records which real path each folder was named after, and the restore
   renames from that.
-- **Every spelling of a path.** Raw (`C:\Users\ada`), JSON-escaped
-  (`C:\\Users\\ada`) and forward-slash (`C:/Users/ada`), in one pass, longest
+- **Every spelling Claude Code reads a path in.** Raw (`C:\Users\ada`),
+  JSON-escaped (`C:\\Users\\ada`) and forward-slash (`C:/Users/ada`), in one
+  pass, longest
   match first, and only on a boundary: `C:\Users\ada` never touches
   `C:\Users\adam`.
 - **Byte-exact everywhere else.** Line endings, untouched lines and file
@@ -204,7 +219,14 @@ The details that make this safe:
 
 - **Nothing already there is lost.** A file the restore would replace is first
   moved into `~/.claude/claudext-replaced/<time>/`, keeping its place. Every
-  JSON file that receives merged keys is copied there beforehand too.
+  JSON file that receives merged keys is copied there beforehand too. That
+  includes `settings.json`, which is replaced by the archive's, not merged.
+- **Newer sessions win.** A session that has gone on since the backup is left
+  as it is instead of being taken back to an earlier point.
+- **It asks for room first.** A backup or a restore that plainly does not fit
+  on the drive is refused before it writes anything. A backup needs about one
+  and a half times the size of what it copies, for a while; a restore into the
+  drive it unpacks on needs about the size of the unpacked archive.
 - **A restore writes only where you agreed.** An archive cannot choose where
   its files go: only the places ClaudExt defines are written, and a custom
   memory folder named in an archive is always shown to you and never written
@@ -218,6 +240,24 @@ The details that make this safe:
   them. The only network traffic is the browser page loading its fonts from
   Google Fonts (it works fine offline) and whatever the package managers do
   when `INVENTORY.md` asks them for their lists.
+
+## Old sessions
+
+When Claude Code starts, it deletes sessions that have not been used for
+`cleanupPeriodDays`, 30 unless your `settings.json` says otherwise, going by the
+date of the session's file. ClaudExt restores every file with the date it had,
+because Claude Code sorts past sessions by it — so an archive that is a few
+weeks old brings back sessions the very next start would delete.
+
+ClaudExt counts them before a restore and offers **Keep Old Sessions**
+(`-KeepOldSessions`), which raises `cleanupPeriodDays` in the restored
+`settings.json` to a year, or longer when a session is older than that. On the
+page it starts ticked, except when the archived settings already name a period:
+that was your choice, so raising it is too. It is never changed without that,
+and the result warns when sessions are at risk — including ones already on this
+machine, when the archived settings keep sessions for less time than yours did. Set it back whenever you like;
+longer means more disk space used. Recent versions of the desktop app keep the
+sessions in their own list regardless.
 
 ## Old disks and custom locations
 
@@ -255,8 +295,13 @@ On macOS and Linux, start with `import.ps1 -DryRun` or a restore into a folder.
   `autoMemoryDirectory` folder — comes back as it does for every project. For
   a folder whose path the archive does not record, only the folder itself
   stays behind, and the restore says so.
-- Terminal output such as Git Bash `/c/Users/...` or WSL `/mnt/c/...` paths is
-  history, and is left as it was written.
+- Terminal output such as Git Bash `/c/Users/...` or WSL `/mnt/c/...` paths, and
+  JSON quoted inside a session's JSON, is history and is left as it was written.
+- The desktop app's session list comes back for the account it was made with.
+  Its format is the app's own and may change; a record the app cannot read is
+  simply not listed, and the conversation is still there for `claude --resume`.
+  How the sidebar is grouped may not come back, and sessions on another
+  computer over SSH are not in the backup at all.
 
 ## FAQ
 
@@ -269,8 +314,10 @@ looks for `C--Users-bob-...` folders while your history is filed under
 text. There is no built-in way to move your sessions, memory and configuration
 to another machine.
 
-**How big is a backup?** Sessions compress well: 5 GB of sessions made a
-1.6 GB archive in testing.
+**How big is a backup, and how long does it take?** Sessions compress well:
+17.5 GB in 47,000 files made a 7 GB archive in testing. On a plain hard disk
+that took about 45 minutes, checking included, and 35 more to restore under
+another user name.
 
 ## License
 

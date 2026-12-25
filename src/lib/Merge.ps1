@@ -33,6 +33,23 @@ function ConvertFrom-ClaudExtJson {
     return ($Text | ConvertFrom-Json -AsHashtable)
 }
 
+function Write-ClaudExtJson {
+    <#
+    .SYNOPSIS
+        Writes a value as JSON the way Claude Code does: UTF-8 without a mark,
+        two spaces, and LF line endings on every platform.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$Value
+    )
+
+    # A line break inside a string is written '\r\n', so only the layout changes.
+    $json = (ConvertTo-Json -InputObject $Value -Depth 100).Replace("`r`n", "`n")
+    [System.IO.File]::WriteAllText($Path, $json, [System.Text.UTF8Encoding]::new($false))
+}
+
 function Merge-JsonPortableKeys {
     <#
     .SYNOPSIS
@@ -116,8 +133,7 @@ function Merge-JsonPortableKeys {
         New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
     }
 
-    $json = $target | ConvertTo-Json -Depth 100
-    [System.IO.File]::WriteAllText($TargetPath, $json, [System.Text.UTF8Encoding]::new($false))
+    Write-ClaudExtJson -Path $TargetPath -Value $target
 
     [pscustomobject]@{ KeysMerged = $merged; KeysPreserved = $preserved; TargetUnreadable = [bool]$unreadable }
 }
@@ -166,7 +182,7 @@ function Export-JsonPortableKeys {
 
     $dir = Split-Path -Parent $DestinationPath
     if ($dir) { [void][System.IO.Directory]::CreateDirectory($dir) }
-    [System.IO.File]::WriteAllText($DestinationPath, ($kept | ConvertTo-Json -Depth 100), [System.Text.UTF8Encoding]::new($false))
+    Write-ClaudExtJson -Path $DestinationPath -Value $kept
     [System.IO.File]::SetLastWriteTimeUtc($DestinationPath, [System.IO.File]::GetLastWriteTimeUtc($SourcePath))
     return @($kept.Keys)
 }

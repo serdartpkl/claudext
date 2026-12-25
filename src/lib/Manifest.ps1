@@ -80,6 +80,7 @@ function Get-AutoMemorySource {
         return [pscustomobject]@{
             Id = 'auto-memory'; Label = 'Auto Memory Folder'; Type = 'copy'; Remap = $true
             Path = ''; Exclude = @(); ExcludeTop = @(); PortableKeys = @(); CatchAll = $false
+            Include = @(); KeepKeys = @()
             Problem = "Auto Memory Folder not backed up: autoMemoryDirectory ($configured) is a folder of the machine this Claude folder came from, and there is no telling where it is here."
         }
     }
@@ -90,6 +91,7 @@ function Get-AutoMemorySource {
     $source = [pscustomobject]@{
         Id = 'auto-memory'; Label = 'Auto Memory Folder'; Type = 'copy'; Remap = $true
         Path = $path; Exclude = @(); ExcludeTop = @(); PortableKeys = @(); CatchAll = $false; Problem = ''
+        Include = @(); KeepKeys = @()
     }
     $homeDir = if ($DiskHome) { $DiskHome } else { Get-UserHome }
     if ((Test-PathWithinRoot -Path $ClaudeDir -Root $path) -or (Test-PathWithinRoot -Path $homeDir -Root $path)) {
@@ -97,6 +99,36 @@ function Get-AutoMemorySource {
         $source.Path = ''
     }
     return $source
+}
+
+function Get-ClaudExtFoldersRunIn {
+    <#
+    .SYNOPSIS
+        Of the folders under a root whose name matches a pattern, the ones
+        whose sessions ran inside a folder with a given name.
+    .DESCRIPTION
+        One session that says where it ran decides for its folder. A folder
+        whose sessions do not say is not returned.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [string[]]$Pattern = @(),
+        [Parameter(Mandatory)][string]$Folder
+    )
+
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return }
+    $inside = '(^|[\\/])' + [regex]::Escape($Folder) + '([\\/]|$)'
+    foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue) {
+        if (@($Pattern | Where-Object { $dir.Name -like $_ }).Count -eq 0) { continue }
+        foreach ($session in Get-ChildItem -LiteralPath $dir.FullName -File -Force -Filter '*.jsonl' -ErrorAction SilentlyContinue) {
+            $cwd = Get-FirstTranscriptCwd -Path $session.FullName
+            if (-not $cwd) { continue }
+            if ($cwd -match $inside) { $dir.Name }
+            break
+        }
+    }
 }
 
 function Get-ClaudExtManifest {
@@ -198,6 +230,10 @@ function Get-ClaudExtManifest {
             }
         }
 
+        # Names that only look like something to leave out are looked into.
+        $excludeTop = @($s.ExcludeTop | Where-Object { $_ })
+        if ($s.ExcludeTopCwd -and $path) { $excludeTop = @(Get-ClaudExtFoldersRunIn -Root $path -Pattern $excludeTop -Folder $s.ExcludeTopCwd) }
+
         $type = if ($s.Type -eq 'remap') { 'copy' } else { $s.Type }
         $exclude = @($s.Exclude | Where-Object { $_ })
         if ($type -eq 'copy') { $exclude = @($exclude + $secrets | Select-Object -Unique) }
@@ -208,8 +244,10 @@ function Get-ClaudExtManifest {
             Remap        = [bool]($s.Remap -or $s.Type -eq 'remap')
             Path         = $path
             Exclude      = $exclude
-            ExcludeTop   = @($s.ExcludeTop | Where-Object { $_ })
+            ExcludeTop   = $excludeTop
             PortableKeys = @($s.PortableKeys | Where-Object { $_ })
+            Include      = @($s.Include | Where-Object { $_ })
+            KeepKeys     = @($s.KeepKeys | Where-Object { $_ })
             CatchAll     = [bool]$s.CatchAll
         }
     }

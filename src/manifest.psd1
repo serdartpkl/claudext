@@ -29,11 +29,14 @@
         # The claude-mem plugin runs its own Claude sessions from a working
         # directory under ~/.claude-mem, so those transcripts land here as a
         # project folder named '<home>--claude-mem-...'. They are the plugin
-        # talking to itself, not your work, and they were 405 MB. Only that
-        # folder name is matched: a project of yours called claude-memory-x,
-        # or a memory file named after it, is kept.
+        # talking to itself, not your work, and they were 405 MB. The name only
+        # makes a folder a suspect: every character but letters, digits and
+        # dashes becomes a dash, so D:\claude-mem or C:\dev\_claude-mem, a
+        # project of yours, looks the same. ExcludeTopCwd settles it: the
+        # folder is left out when its sessions ran inside a folder of that
+        # name, and kept when they did not or there is no telling.
         @{ Id = 'transcripts'; Label = 'Transcripts & Memory'; Type = 'copy'; Remap = $true
-           Path = '~/.claude/projects'; ExcludeTop = @('*--claude-mem', '*--claude-mem-*') }
+           Path = '~/.claude/projects'; ExcludeTop = @('*--claude-mem', '*--claude-mem-*'); ExcludeTopCwd = '.claude-mem' }
 
         @{ Id = 'skills';   Label = 'Skills';         Type = 'copy'; Remap = $true; Path = '~/.claude/skills' }
         @{ Id = 'tasks';    Label = 'Tasks';          Type = 'copy'; Remap = $true; Path = '~/.claude/tasks' }
@@ -55,6 +58,7 @@
                           'shell-snapshots', 'debug', 'telemetry', 'statsig', 'cache', 'downloads',
                           'ide', 'file-history', 'image-cache', 'feedback', 'local', 'logs',
                           'remote-settings.json', 'policy-limits.json', '.last-cleanup',
+                          'state', 'spares', 'daemon', 'daemon.log*', 'mcp-needs-auth-cache.json',
                           'claudext-replaced', '*.lock', '*.tmp') }
 
         # Mixes portable state with machine identity. Only the portable keys
@@ -79,6 +83,35 @@
                Linux   = '~/.config/Claude/claude_desktop_config.json'
            }
            PortableKeys = @('mcpServers', 'preferences') }
+
+        # The desktop app's list of Claude Code sessions: one small record
+        # each, with its title, folder and whether it is archived. The
+        # conversations are the transcripts above; without the records the
+        # app has them and lists none. Include takes the records alone, not
+        # the app's own files beside them. KeepKeys are the only fields a
+        # record keeps, on the way into the archive and again on the way out:
+        # the rest is this machine's, or the account's, and the app fills it
+        # in again.
+        @{ Id = 'desktop-sessions'; Label = 'Desktop Session List'; Type = 'copy'; Remap = $true
+           Path = @{
+               Windows = '~/AppData/Roaming/Claude/claude-code-sessions'
+               macOS   = '~/Library/Application Support/Claude/claude-code-sessions'
+               Linux   = '~/.config/Claude/claude-code-sessions'
+           }
+           Include  = @('local_*.json')
+           KeepKeys = @('sessionId', 'cliSessionId', 'recordKind',
+                        'title', 'titleSource', 'titleSetAtMs', 'titleTurn', 'previousTitles',
+                        'cwd', 'originCwd', 'cwdMoves', 'worktreePath', 'worktreeName', 'worktreeSubfolder',
+                        'branch', 'sourceBranch', 'workedBranches', 'writtenBranches',
+                        'createdAt', 'lastActivityAt', 'lastFocusedAt', 'completedTurns',
+                        'isArchived', 'archiveSetAtMs', 'isStarred',
+                        'model', 'effort', 'permissionMode', 'chromePermissionMode', 'sessionSettings',
+                        'enabledMcpTools', 'alwaysAllowedReasons', 'sessionPermissionUpdates',
+                        'classifierSummaryEnabled',
+                        'priorCliSessionIds', 'priorCliSessionLeftAt', 'lastAssistantCliSessionId',
+                        'lastAssistantUuid', 'transcriptModelStates', 'forkedFromSessionId', 'spawnedFrom',
+                        'startChain', 'rewindEdges', 'lineageDetached', 'lineageDetachedBy',
+                        'publishedArtifacts') }
 
         # OAuth token and trusted-device token. The archive is unencrypted and
         # a fresh /login costs ten seconds.
